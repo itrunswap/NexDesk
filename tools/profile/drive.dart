@@ -12,6 +12,7 @@ void driveProfile(NativeDesktop? native, List<String> args) {
   final directory = Platform.environment['NEXDESK_BENCH_DIR'];
   if (directory == null || native == null) return;
   final decodeOnly = Platform.environment['NEXDESK_BENCH_DECODE_ONLY'] == '1';
+  final single = int.tryParse(Platform.environment['NEXDESK_BENCH_SINGLE'] ?? '');
   File file(String name) => File('$directory/$name');
   if (args.length == 2 && args.first == SessionWindowLaunch.argument) {
     final id = SessionWindowLaunch.decode(args.last).viewer;
@@ -56,7 +57,7 @@ void driveProfile(NativeDesktop? native, List<String> args) {
       record({'phase':'first_paint'});
       await phase('idle',18);
       SessionWindow.onClosed((id)=>file('closed-$id').writeAsStringSync('yes'));
-      for(final size in decodeOnly ? [1080,2160] : [1080,2160,1080]) {
+      for(final size in single!=null ? [single] : decodeOnly ? [1080,2160] : [1080,2160,1080]) {
         final credentials=jsonDecode(file('fixture.json').readAsStringSync()) as Map;
         final port=credentials['port'] as int;
         record({'phase':'connect-$size'});
@@ -89,6 +90,7 @@ void driveProfile(NativeDesktop? native, List<String> args) {
         file('motion').writeAsStringSync('scroll');
         await phase('scroll-$size',26,id);
         file('motion').writeAsStringSync('static');
+        if(single!=null) break;
         record({'phase':'disconnect-$size'});
         if(decodeOnly) {
           await native.preview.stop(id);

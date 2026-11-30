@@ -1,18 +1,21 @@
-name: Profile mobile control clients
+name: Measure desktop resources
 on: workflow_dispatch
 permissions:
   contents: read
+  actions: read
 jobs:
-  mobile:
+  desktop:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 65
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - {os: ubuntu-24.04, platform: android}
-          - {os: macos-26, platform: ios}
-    name: ${{ matrix.platform }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 65
+        os: [ubuntu-24.04]
+    env:
+      NEXDESK_DEFAULT_DIRECTORY: http://127.0.0.1:54000
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: 0
     steps:
       - uses: actions/checkout@v5
         with:
@@ -20,49 +23,80 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - uses: actions/setup-node@v5
-        with:
-          node-version: '24'
-      - name: Prepare isolated fixture and tester
+      - name: Set up sampler
         run: |
-          python tools/profile/prepare.py
           python -m pip install psutil==7.2.2
           mkdir -p out
-          bash tools/profile/mobile-cert.sh
-          git clone --depth 1 --branch 3.47.0 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
-          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
-          rustup toolchain install 1.96.0 --profile minimal
-          rustup override set 1.96.0
-          rustup target add wasm32-unknown-unknown
-      - name: Install native WebRTC requirements
+      - name: Load original macOS release for an independent startup test
+        if: runner.os == 'macOS'
+        uses: actions/download-artifact@v4
+        with:
+          name: macOS-arm64-preview
+          run-id: 46039176432
+          github-token: ${{ github.token }}
+          path: original
+        continue-on-error: true
+      - name: Install Linux desktop and codec build dependencies
         if: runner.os == 'Linux'
         run: |
+          sudo apt-get update -qq
           if ! command -v clang++-22 >/dev/null; then
             curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/llvm.asc"
             gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" | grep -q 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
             sudo install -m 644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/qa-llvm.asc
             echo 'deb [signed-by=/etc/apt/keyrings/qa-llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/qa-llvm.list
+            sudo apt-get update -qq
+            sudo apt-get install -y clang-22
           fi
-          sudo apt-get update -qq
-          sudo apt-get install -y clang-22 pkg-config libgtk-3-dev libsecret-1-dev libasound2-dev libpulse-dev libx11-dev libxtst-dev libxfixes-dev libxdamage-dev libxrandr-dev libxkbcommon-dev libgbm-dev libdrm-dev acl
           echo CC=clang-22 >> "$GITHUB_ENV"
           echo CXX=clang++-22 >> "$GITHUB_ENV"
-      - name: Build local media peer and web application
-        env:
-          MACOSX_DEPLOYMENT_TARGET: '12.0'
+          sudo apt-get install -y clang ninja-build cmake pkg-config libgtk-3-dev liblzma-dev libsecret-1-dev libasound2-dev libpulse-dev libx11-dev libxtst-dev libxfixes-dev libxdamage-dev libxrandr-dev libxkbcommon-dev libgbm-dev libdrm-dev xvfb dbus-x11 gnome-keyring mesa-utils libclang-dev libc++-dev libc++abi-dev
+      - name: Prepare release instrumentation and compilers
         run: |
-          cargo build --release --locked -p nexdesk-agent -p nexdesk-signaling
-          cargo install wasm-bindgen-cli --version 0.2.130 --locked
-          bash tools/m4/build-web.sh
-      - name: Profile installed Android app
-        if: runner.os == 'Linux'
-        run: bash tools/profile/mobile-android.sh
-      - name: Profile installed iOS app
+          python tools/profile/prepare.py
+          rustup toolchain install 1.96.0 --profile minimal
+          rustup override set 1.96.0
+          git clone --depth 1 --branch 3.47.0 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Build local directory
+        run: cargo build --release --locked -p nexdesk-signaling
+      - name: Run original macOS startup test
         if: runner.os == 'macOS'
-        run: bash tools/profile/mobile-ios.sh
-      - uses: actions/upload-artifact@v4
+        run: |
+          archive=$(find original -name 'NexDesk-0.1.13-Desktop-macOS-arm64.zip' -print -quit)
+          if test -n "$archive"; then
+            bundle=$(dirname "$archive")
+            (cd "$bundle"; shasum -a 256 -c *.sha256; ditto -x -k *.zip .; codesign --verify --deep --strict NexDesk.app)
+            bash tools/profile/mac-run.sh "$bundle/NexDesk.app/Contents/MacOS/NexDesk" out/original-mac.json --idle-only
+          fi
+      - name: Build macOS Release
+        if: runner.os == 'macOS'
+        run: bash tools/release/package-macos.sh
+      - name: Measure macOS
+        if: runner.os == 'macOS'
+        run: bash tools/profile/mac-run.sh apps/desktop/build/macos/Build/Products/Release/NexDesk.app/Contents/MacOS/NexDesk out/mac.json
+      - name: Isolate native decoding from macOS window presentation
+        if: runner.os == 'macOS'
+        env:
+          NEXDESK_BENCH_DECODE_ONLY: "1"
+        run: bash tools/profile/mac-run.sh apps/desktop/build/macos/Build/Products/Release/NexDesk.app/Contents/MacOS/NexDesk out/mac-decoder-only.json
+      - name: Build Linux Release
+        if: runner.os == 'Linux'
+        run: |
+          cargo build --release --locked -p nexdesk-agent -p nexdesk-ffi
+          cd apps/desktop
+          flutter pub get --enforce-lockfile
+          flutter build linux --release --dart-define=NEXDESK_DEFAULT_DIRECTORY=http://127.0.0.1:54000
+          cp ../../target/release/{nexdesk-agent,libnexdesk_ffi.so} build/linux/x64/release/bundle/
+      - name: Measure Linux
+        if: runner.os == 'Linux'
+        run: |
+          NEXDESK_BENCH_SINGLE=1080 xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash -c 'printf "fixture" | gnome-keyring-daemon --unlock --components=secrets; python tools/profile/collect.py apps/desktop/build/linux/x64/release/bundle/nexdesk_desktop out/linux-1080.json --directory-exe target/release/nexdesk-signaling'
+          NEXDESK_BENCH_SINGLE=2160 xvfb-run -a -s '-screen 0 1920x1080x24' dbus-run-session -- bash -c 'printf "fixture" | gnome-keyring-daemon --unlock --components=secrets; python tools/profile/collect.py apps/desktop/build/linux/x64/release/bundle/nexdesk_desktop out/linux-2160.json --directory-exe target/release/nexdesk-signaling'
+      - name: Save measurement data
         if: always()
+        uses: actions/upload-artifact@v4
         with:
-          name: resource-${{ matrix.platform }}
+          name: resource-${{ matrix.os }}
           path: out/*.json
           retention-days: 7
