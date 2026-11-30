@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 d="$RUNNER_TEMP/mobile-qa"
+export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
 mkdir -p "$HOME/.gradle/init.d"
 cat > "$HOME/.gradle/init.d/qa-central.gradle" <<'GRADLE'
 def addCentral = { repos ->
@@ -20,8 +21,12 @@ sed -i 's|mavenCentral()|maven { url = uri("https://maven-central.storage-downlo
 res=apps/desktop/android/app/src/main/res
 mkdir -p "$res/raw" "$res/xml"
 cp "$d/ca.crt" "$res/raw/qa_ca.crt"
-echo '<network-security-config><domain-config><domain>localhost</domain><trust-anchors><certificates src="@raw/qa_ca"/></trust-anchors></domain-config></network-security-config>' > "$res/xml/qa_network.xml"
-sed -i 's/<application/<application android:networkSecurityConfig="@xml\/qa_network"/' apps/desktop/android/app/src/main/AndroidManifest.xml
+echo '<network-security-config><domain-config><domain>localhost</domain><trust-anchors><certificates src="@raw/qa_ca"/></trust-anchors></domain-config></network-security-config>' > "$res/xml/nexdesk_network.xml"
+export NEXDESK_ANDROID_SIGNING_PROPERTIES="$d/qa-signing.properties"
+pass=$(openssl rand -hex 24)
+keytool -genkeypair -keystore "$d/qa-local.p12" -storetype PKCS12 -keyalg RSA -keysize 2048 -alias local-test -validity 7 -storepass "$pass" -keypass "$pass" -dname 'CN=NexDesk Disposable Android Emulator Test' >/dev/null
+printf 'storeFile=qa-local.p12\nstorePassword=%s\nkeyAlias=local-test\nkeyPassword=%s\n' "$pass" "$pass" > "$NEXDESK_ANDROID_SIGNING_PROPERTIES"
+unset pass
 cd apps/desktop
 flutter pub get --enforce-lockfile
 for i in 1 2 3; do

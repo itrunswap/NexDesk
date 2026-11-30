@@ -12,6 +12,7 @@
     window.RTCPeerConnection=class extends RT {constructor(...a) { super(...a); peers.push(this); }};
     await until(()=>document.querySelector('input[name=device]'),'no app entry');
     await send({phase:'idle'}); await sleep(14000);
+    await send({phase:'connecting'});
     const cfg=await (await fetch('/qa/fixture')).json();
     const put=(el,value)=>{Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,'value').set.call(el,value);el.dispatchEvent(new Event('input',{bubbles:true}));};
     put(document.querySelector('input[name=device]'),cfg.device);

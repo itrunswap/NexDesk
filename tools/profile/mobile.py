@@ -63,7 +63,8 @@ def host_events():
 
 def android_sample():
     lines=adb("ps","-A","-o","PID,NAME,ARGS").splitlines()[1:]
-    ids={}
+    rootpid=adb("pidof","-s","dev.nexdesk.nexdesk_desktop").strip()
+    ids={rootpid:"app"} if rootpid.isdecimal() else {}
     for l in lines:
         parts=l.split(None,2)
         if len(parts)<2 or not parts[0].isdecimal():continue
