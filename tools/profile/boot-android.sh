@@ -2,11 +2,15 @@
 set -euo pipefail
 export PATH="$ANDROID_HOME/cmdline-tools/latest/bin:$ANDROID_HOME/platform-tools:$PATH"
 d="$RUNNER_TEMP/mobile-qa"
+export ANDROID_AVD_HOME="$d/avd-index"
+mkdir -p "$ANDROID_AVD_HOME"
 df -h "$RUNNER_TEMP"
 sdkmanager 'system-images;android-35;google_apis;x86_64' >/dev/null
 printf 'no\n' | avdmanager create avd -n resources --path "$d/resources.avd" -k 'system-images;android-35;google_apis;x86_64' --force
 sudo setfacl -m "u:$USER:rw" /dev/kvm
 emulator="$ANDROID_HOME/emulator/emulator"
+printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' "$d/resources.avd" > "$ANDROID_AVD_HOME/resources.ini"
+"$emulator" -list-avds | grep -Fx resources
 "$emulator" -accel-check
 config="$d/resources.avd/config.ini"
 sed -i '/^disk.dataPartition.size=/d' "$config"
