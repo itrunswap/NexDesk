@@ -1,6 +1,20 @@
 #!/usr/bin/env bash
 set -euo pipefail
 d="$RUNNER_TEMP/mobile-qa"
+mkdir -p "$HOME/.gradle/init.d"
+cat > "$HOME/.gradle/init.d/qa-central.gradle" <<'GRADLE'
+def addCentral = { repos ->
+    repos.maven { name = "QaGoogleCentral"; url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }
+}
+beforeSettings { s ->
+    addCentral(s.pluginManagement.repositories)
+    addCentral(s.dependencyResolutionManagement.repositories)
+}
+beforeProject { p ->
+    addCentral(p.buildscript.repositories)
+    if (p.repositories.empty) addCentral(p.repositories)
+}
+GRADLE
 res=apps/desktop/android/app/src/main/res
 mkdir -p "$res/raw" "$res/xml"
 cp "$d/ca.crt" "$res/raw/qa_ca.crt"
@@ -8,7 +22,11 @@ echo '<network-security-config><domain-config><domain>localhost</domain><trust-a
 sed -i 's/<application/<application android:networkSecurityConfig="@xml\/qa_network"/' apps/desktop/android/app/src/main/AndroidManifest.xml
 cd apps/desktop
 flutter pub get --enforce-lockfile
-flutter build apk --release --target-platform android-x64 --dart-define=NEXDESK_DEFAULT_DIRECTORY=https://localhost:54361
+for i in 1 2 3; do
+  if flutter build apk --release --target-platform android-x64 --dart-define=NEXDESK_DEFAULT_DIRECTORY=https://localhost:54361; then break; fi
+  if test "$i" = 3; then exit 1; fi
+  sleep 15
+done
 cd ../..
 sdkmanager 'system-images;android-35;google_apis;x86_64' >/dev/null
 printf 'no\n' | avdmanager create avd -n resources -k 'system-images;android-35;google_apis;x86_64' --force
