@@ -8,6 +8,8 @@ def addCentral = { repos ->
 }
 beforeSettings { s ->
     addCentral(s.pluginManagement.repositories)
+    s.pluginManagement.repositories.google()
+    s.pluginManagement.repositories.gradlePluginPortal()
     addCentral(s.dependencyResolutionManagement.repositories)
 }
 beforeProject { p ->
