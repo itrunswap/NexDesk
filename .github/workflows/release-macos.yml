@@ -62,7 +62,11 @@ jobs:
           cargo build --release --locked -p nexdesk-signaling
           bash tools/release/package-macos.sh
           binary=apps/desktop/build/macos/Build/Products/Release/NexDesk.app/Contents/MacOS/NexDesk
+          (sleep 6; bash tools/profile/measure-mac.command "$RUNNER_TEMP/personalsample.csv" 14) &
+          local_sampler=$!
           NEXDESK_BENCH_SINGLE=2160 bash tools/profile/mac-run.sh "$binary" out/frame-pool-off.json
+          wait "$local_sampler"
+          awk -F, 'NR>1 && $2>=1 && $3>10 {found=1} END{exit !found}' "$RUNNER_TEMP/personalsample.csv"
           NEXDESK_BENCH_SINGLE=2160 NEXDESK_QA_FRAME_POOL=1 bash tools/profile/mac-run.sh "$binary" out/frame-pool-on.json
       - name: Save isolated Mac A/B comparison
         if: always()
