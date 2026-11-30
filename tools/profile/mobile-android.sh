@@ -34,8 +34,24 @@ for i in 1 2 3; do
   if test "$i" = 3; then exit 1; fi
   sleep 15
 done
+if test -f android/gradlew; then (cd android && bash gradlew --stop); fi
 cd ../..
 timeout 20 adb wait-for-device
 adb install apps/desktop/build/app/outputs/flutter-apk/app-release.apk
 adb reverse tcp:54361 tcp:54361
-python tools/profile/mobile.py android target/release/nexdesk-agent target/release/nexdesk-signaling out/android.json
+if python tools/profile/mobile.py android target/release/nexdesk-agent target/release/nexdesk-signaling out/android.json; then exit 0; fi
+timeout 8 adb shell am force-stop dev.nexdesk.nexdesk_desktop || true
+relay=$(ip -o -4 addr show scope global | awk '{split($4,x,"/");print x[1];exit}')
+python -c 'import ipaddress,sys; a=ipaddress.ip_address(sys.argv[1]);assert a.version==4 and a.is_private and not a.is_loopback' "$relay"
+export NEXDESK_TURN_SECRET="$(openssl rand -hex 32)"
+export NEXDESK_TURN_URLS='turn:127.0.0.1:3479?transport=tcp turn:10.0.2.2:3479?transport=udp'
+export NEXDESK_ICE_RELAY_ONLY=1
+umask 077
+printf 'listening-ip=127.0.0.1\nlistening-port=3479\nrelay-ip=%s\nmin-port=51260\nmax-port=51269\nno-cli\nno-tls\nno-dtls\nno-multicast-peers\nuse-auth-secret\nstatic-auth-secret=%s\nrealm=local-nexdesk-test\ndenied-peer-ip=0.0.0.0-255.255.255.255\nallowed-peer-ip=%s\n' "$relay" "$NEXDESK_TURN_SECRET" "$relay" > "$d/turn.conf"
+turnserver -c "$d/turn.conf" --pidfile="$d/turn.pid" --log-file=stdout >"$d/turn.log" 2>&1 &
+turnpid=$!
+trap 'kill "$turnpid" 2>/dev/null || true' EXIT
+sleep 1; kill -0 "$turnpid"
+timeout 8 adb reverse tcp:3479 tcp:3479
+mkdir -p out/android-relay
+python tools/profile/mobile.py android target/release/nexdesk-agent target/release/nexdesk-signaling out/android-relay/android.json

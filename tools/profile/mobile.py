@@ -18,7 +18,10 @@ def proc(args,**env):
     p=subprocess.Popen(args,stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True,env={**os.environ,**env})
     children.append(p);return p
 def cli(*args):return command(list(args))
-def adb(*args):return cli("adb","shell",*args)
+def adb(*args):
+    try:
+        return subprocess.run(["adb","shell",*args],capture_output=True,text=True,timeout=4).stdout.strip()
+    except (OSError,subprocess.TimeoutExpired):return ""
 
 class Gateway(http.server.BaseHTTPRequestHandler):
     def log_message(self,*args):pass
@@ -81,25 +84,24 @@ def host_events():
             h.stdin.write(json.dumps(dict(command="decide",request=e["request"],decision="view",capabilities=0))+"\n");h.stdin.flush()
 
 def android_sample():
-    lines=adb("ps","-A","-o","PID,NAME,ARGS").splitlines()[1:]
+    lines=adb("ps","-A","-o","PID,TIME,NAME,ARGS").splitlines()[1:]
     rootpid=adb("pidof","-s","dev.nexdesk.nexdesk_desktop").strip()
     ids={rootpid:"app"} if rootpid.isdecimal() else {}
-    for l in lines:
-        parts=l.split(None,2)
-        if len(parts)<2 or not parts[0].isdecimal():continue
-        if parts[1]=="dev.nexdesk.nexdesk_desktop": ids[parts[0]]="app"
-        elif re.search(r'webview.*(?:sandboxed_process|privileged_process)',l,re.I):ids[parts[0]]="webview"
-    vals={}
     cpus={}
+    for l in lines:
+        parts=l.split(None,3)
+        if len(parts)<3 or not parts[0].isdecimal():continue
+        if parts[2]=="dev.nexdesk.nexdesk_desktop": ids[parts[0]]="app"
+        elif re.search(r'webview.*(?:sandboxed_process|privileged_process)',l,re.I):ids[parts[0]]="webview"
+        if parts[0] in ids and re.fullmatch(r'(?:\d+:){1,2}\d+(?:\.\d+)?',parts[1]):
+            cpu=0.0
+            for val in parts[1].split(':'):cpu=cpu*60+float(val)
+            cpus[parts[0]]=cpu
+    vals={}
     for pid,name in ids.items():
         report=adb("dumpsys","meminfo",pid)
         match=re.search(r'TOTAL PSS:\s*([\d,]+)',report) or re.search(r'^\s*TOTAL\s+([\d,]+)',report,re.M)
         if match: vals[name]=vals.get(name,0)+int(match[1].replace(",",""))*1024
-        stat=adb("cat",f"/proc/{pid}/stat").rsplit(")",1)
-        if len(stat)==2:
-            fields=stat[1].split()
-            if len(fields)>12 and fields[11].isdecimal() and fields[12].isdecimal():
-                cpus[pid]=(int(fields[11])+int(fields[12]))/ticks
     return vals,cpus
 
 def ios_sample():
@@ -149,7 +151,6 @@ try:
             '--user-data-dir='+str(work/'qa-browser'),'--ignore-certificate-errors-spki-list='+os.environ['NEXDESK_TEST_CERT_SPKI'],
             '--window-size=500,900','https://localhost:54361/?client=mobile'])
     else:
-        clock_ticks=adb("getconf","CLK_TCK");ticks=int(clock_ticks) if clock_ticks.isdecimal() else 100
         out["guest"]={"kind":"Android Emulator","build":"release","sdk":adb("getprop","ro.build.version.sdk"),"abi":adb("getprop","ro.product.cpu.abi")}
         print(adb("am","start","-n","dev.nexdesk.nexdesk_desktop/.MainActivity"),flush=True)
     until=time.monotonic()+155
