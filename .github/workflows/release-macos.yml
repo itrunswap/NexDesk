@@ -40,6 +40,16 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update -qq
+          if ! command -v clang++-22 >/dev/null; then
+            curl -fsSL https://apt.llvm.org/llvm-snapshot.gpg.key -o "$RUNNER_TEMP/llvm.asc"
+            gpg --show-keys --with-colons "$RUNNER_TEMP/llvm.asc" | grep -q 6084F3CF814B57C1CF12EFD515CF4D18AF4F7421
+            sudo install -m 644 "$RUNNER_TEMP/llvm.asc" /etc/apt/keyrings/qa-llvm.asc
+            echo 'deb [signed-by=/etc/apt/keyrings/qa-llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' | sudo tee /etc/apt/sources.list.d/qa-llvm.list
+            sudo apt-get update -qq
+            sudo apt-get install -y clang-22
+          fi
+          echo CC=clang-22 >> "$GITHUB_ENV"
+          echo CXX=clang++-22 >> "$GITHUB_ENV"
           sudo apt-get install -y clang ninja-build cmake pkg-config libgtk-3-dev liblzma-dev libsecret-1-dev libasound2-dev libpulse-dev libx11-dev libxtst-dev libxfixes-dev libxdamage-dev libxrandr-dev libxkbcommon-dev libgbm-dev libdrm-dev xvfb dbus-x11 gnome-keyring mesa-utils libclang-dev libc++-dev libc++abi-dev
       - name: Prepare release instrumentation and compilers
         run: |
@@ -53,9 +63,11 @@ jobs:
       - name: Run original macOS startup test
         if: runner.os == 'macOS'
         run: |
-          if test -f original/NexDesk-0.1.13-Desktop-macOS-arm64.zip; then
-            (cd original; shasum -a 256 -c *.sha256; ditto -x -k *.zip .; codesign --verify --deep --strict NexDesk.app)
-            bash tools/profile/mac-run.sh original/NexDesk.app/Contents/MacOS/NexDesk out/original-mac.json --idle-only
+          archive=$(find original -name 'NexDesk-0.1.13-Desktop-macOS-arm64.zip' -print -quit)
+          if test -n "$archive"; then
+            bundle=$(dirname "$archive")
+            (cd "$bundle"; shasum -a 256 -c *.sha256; ditto -x -k *.zip .; codesign --verify --deep --strict NexDesk.app)
+            bash tools/profile/mac-run.sh "$bundle/NexDesk.app/Contents/MacOS/NexDesk" out/original-mac.json --idle-only
           fi
       - name: Build macOS Release
         if: runner.os == 'macOS'
@@ -63,6 +75,11 @@ jobs:
       - name: Measure macOS
         if: runner.os == 'macOS'
         run: bash tools/profile/mac-run.sh apps/desktop/build/macos/Build/Products/Release/NexDesk.app/Contents/MacOS/NexDesk out/mac.json
+      - name: Isolate native decoding from macOS window presentation
+        if: runner.os == 'macOS'
+        env:
+          NEXDESK_BENCH_DECODE_ONLY: "1"
+        run: bash tools/profile/mac-run.sh apps/desktop/build/macos/Build/Products/Release/NexDesk.app/Contents/MacOS/NexDesk out/mac-decoder-only.json
       - name: Build Linux Release
         if: runner.os == 'Linux'
         run: |

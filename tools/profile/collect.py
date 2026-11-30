@@ -48,7 +48,7 @@ def tree(root):
 
 
 def measure(process, previous):
-    result = {"rss":0, "memory":0, "cpu_seconds":0, "read":0, "write":0, "threads":0, "procs":0}
+    result = {"rss":0, "memory":0, "cpu_seconds":0, "read":0, "write":0, "threads":0, "procs":0, "by_name":{}}
     for p in tree(process):
         try:
             with p.oneshot():
@@ -72,6 +72,8 @@ def measure(process, previous):
                     io = p.io_counters()
                     rd, wr = io.read_bytes, io.write_bytes
                 result["memory"] += mem
+                n = p.name()
+                result["by_name"][n] = result["by_name"].get(n,0) + mem
                 cur = (t.user+t.system, rd, wr)
                 if key in previous:
                     last = previous[key]
@@ -133,6 +135,7 @@ def run(opts):
             with sqlite3.connect(work/"gui"/"desktop.sqlite3") as db:
                 db.execute(schema)
                 db.execute("INSERT INTO desktop_preferences VALUES (1,1,?,0,'',53980,'','',0,'','auto',30)",(origin,))
+            db.close()
             out["directory_running"]=bool(directory)
             if not opts.idle_only:
                 fixture = subprocess.Popen([str(agent),"host","--listen","127.0.0.1:0","--volatile","--codec","h264","--fps","30"],
@@ -156,6 +159,10 @@ def run(opts):
             gui = subprocess.Popen([str(exe)],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
             viewer = psutil.Process(gui.pid)
             sender = psutil.Process(fixture.pid) if fixture else None
+            gpu = None
+            if OS=="Windows":
+                from windows_gpu import GPU, group
+                gpu = GPU()
             prev = time.monotonic()
             seen = {}
             next_tick = prev
@@ -164,9 +171,25 @@ def run(opts):
                 sample = {"ms":int(time.time()*1000),"dt":round(now-prev,5),
                           "viewer":measure(viewer,old[0])}
                 if sender: sample["fixture"]=measure(sender,old[1])
+                if gpu:
+                    entries = gpu.snapshot()
+                    sample["viewer"]["gpu"]=group(entries,[p.pid for p in tree(viewer)])
+                    if sender: sample["fixture"]["gpu"]=group(entries,[p.pid for p in tree(sender)])
                 out["samples"].append(sample)
                 prev = now
                 events = read_events(work/"stages.jsonl")
+                if OS=="Darwin" and events and not opts.idle_only:
+                    tag=next((e for e in reversed(events) if "phase" in e),{})
+                    label=tag.get("phase","")
+                    if label in ("idle","static-2160","scroll-2160","disconnected-2160") and sample["ms"]-tag["at"]>12500 and label not in out.setdefault("vmmap",{}):
+                        out["vmmap"][label]=[]
+                        def maps(label=label):
+                            try:
+                                report=command(["vmmap","-summary",str(viewer.pid)])
+                                out["vmmap"][label]=[l.strip() for l in report.splitlines() if any(t in l for t in (
+                                    "Physical footprint","IOSurface","CoreAnimation","IOKit","MALLOC_LARGE","MALLOC_MEDIUM","MALLOC_SMALL","VM_ALLOCATE","Metal","CoreVideo","TOTAL"))]
+                            except (OSError,subprocess.TimeoutExpired): pass
+                        threading.Thread(target=maps,daemon=True).start()
                 if not opts.idle_only:
                     for e in events:
                         if e.get("phase") and e["at"] not in seen:
@@ -181,6 +204,7 @@ def run(opts):
                 next_tick += 0.5
                 time.sleep(max(0,next_tick-time.monotonic()))
             out["complete"]=True
+            if gpu: gpu.close()
         except Exception as error:
             out.update(complete=False,error=str(error))
         finally:

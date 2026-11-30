@@ -11,6 +11,7 @@ import 'package:nexdesk_desktop/lan/session_window.dart';
 void driveProfile(NativeDesktop? native, List<String> args) {
   final directory = Platform.environment['NEXDESK_BENCH_DIR'];
   if (directory == null || native == null) return;
+  final decodeOnly = Platform.environment['NEXDESK_BENCH_DECODE_ONLY'] == '1';
   File file(String name) => File('$directory/$name');
   if (args.length == 2 && args.first == SessionWindowLaunch.argument) {
     final id = SessionWindowLaunch.decode(args.last).viewer;
@@ -55,7 +56,7 @@ void driveProfile(NativeDesktop? native, List<String> args) {
       record({'phase':'first_paint'});
       await phase('idle',18);
       SessionWindow.onClosed((id)=>file('closed-$id').writeAsStringSync('yes'));
-      for(final size in [1080,2160,1080]) {
+      for(final size in decodeOnly ? [1080,2160] : [1080,2160,1080]) {
         final credentials=jsonDecode(file('fixture.json').readAsStringSync()) as Map;
         final port=credentials['port'] as int;
         record({'phase':'connect-$size'});
@@ -76,11 +77,12 @@ void driveProfile(NativeDesktop? native, List<String> args) {
             resolution:StreamResolution.values.firstWhere((v)=> v.shortSide==size));
         final cfg=DesktopSettings(quality:'clear',fps:30,streamResolution:quality.resolution);
         final launch=SessionWindowLaunch(viewer:id,address:'127.0.0.1',port:port,origin:null,settings:cfg,saved:false);
-        if(!await SessionWindow.open(launch,'NexDesk · resource test')) throw StateError('window open failed');
+        if(!decodeOnly && !await SessionWindow.open(launch,'NexDesk · resource test')) throw StateError('window open failed');
         await waitFor(()=>(collaboration.inspect(id)['session'] as Map?)?['capabilities'] is int,'no session channel');
+        if(decodeOnly) await collaboration.setQuality(id,quality);
         await waitFor((){
           final state=native.preview.inspect(id);
-          return state.height==size && state.presented>2;
+          return state.height==size && (decodeOnly || state.presented>2);
         },'no $size visible video frames');
         file('motion').writeAsStringSync('static');
         await phase('static-$size',24,id);
@@ -88,8 +90,12 @@ void driveProfile(NativeDesktop? native, List<String> args) {
         await phase('scroll-$size',26,id);
         file('motion').writeAsStringSync('static');
         record({'phase':'disconnect-$size'});
-        file('close-$id').writeAsStringSync('yes');
-        await waitFor(()=>file('closed-$id').existsSync(),'window close timed out');
+        if(decodeOnly) {
+          await native.preview.stop(id);
+        } else {
+          file('close-$id').writeAsStringSync('yes');
+          await waitFor(()=>file('closed-$id').existsSync(),'window close timed out');
+        }
         await phase('disconnected-$size',17);
       }
       record({'phase':'done'});
