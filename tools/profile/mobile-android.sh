@@ -12,9 +12,9 @@ beforeSettings { s ->
 }
 beforeProject { p ->
     addCentral(p.buildscript.repositories)
-    if (p.repositories.empty) addCentral(p.repositories)
 }
 GRADLE
+sed -i 's|mavenCentral()|maven { url = uri("https://maven-central.storage-download.googleapis.com/maven2/") }; mavenCentral()|' apps/desktop/android/build.gradle.kts
 res=apps/desktop/android/app/src/main/res
 mkdir -p "$res/raw" "$res/xml"
 cp "$d/ca.crt" "$res/raw/qa_ca.crt"
