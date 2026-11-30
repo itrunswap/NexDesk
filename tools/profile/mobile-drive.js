@@ -6,8 +6,8 @@
     while(Date.now()<untilAt) {const val=await check();if(val)return val;await sleep(130);}
     throw Error(label);
   };
+  const peers=[];
   try {
-    const peers=[];
     const RT=window.RTCPeerConnection;
     window.RTCPeerConnection=class extends RT {constructor(...a) { super(...a); peers.push(this); }};
     await until(()=>document.querySelector('input[name=device]'),'no app entry');
@@ -43,5 +43,14 @@
       }
     }
     peers.forEach(p=>p.close());await send({phase:'disconnected'});await sleep(12000);await send({phase:'done'});
-  } catch (err) {await send({failure:String(err.message).slice(0,160)});}
+  } catch (err) {
+    const p=peers[peers.length-1];
+    if(p){
+      let inbound;
+      try{inbound=[...(await p.getStats()).values()].find(x=>x.type==='inbound-rtp' && (x.kind==='video'||x.mediaType==='video'));}catch{}
+      await send({diagnostic:'peer',ice:p.iceConnectionState,connection:p.connectionState,
+        frames:inbound?.framesDecoded||0,bytes:inbound?.bytesReceived||0,width:document.querySelector('video')?.videoWidth||0});
+    }
+    await send({failure:String(err.message).slice(0,160)});
+  }
 })();

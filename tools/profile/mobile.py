@@ -52,7 +52,7 @@ class Gateway(http.server.BaseHTTPRequestHandler):
         if path=="/qa/fixture":
             return self.reply(200,"application/json",json.dumps(cfg).encode())
         if path=="/qa/event":
-            item=json.loads(body);item={k:v for k,v in item.items() if k in ("failure","phase","observation","width","height","frames","bytes","decoder")}
+            item=json.loads(body);item={k:v for k,v in item.items() if k in ("failure","phase","observation","width","height","frames","bytes","decoder","diagnostic","ice","connection")}
             item["at"]=round(time.time()*1000)
             with lock:out["events"].append(item)
             if item.get("phase","").startswith(("static-","scroll-")):motion.write_text(item["phase"].split("-")[0])
@@ -126,7 +126,9 @@ try:
     server=http.server.ThreadingHTTPServer(("127.0.0.1",54361),Gateway);context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(str(work/"localhost.crt"),str(work/"localhost.key"));server.socket=context.wrap_socket(server.socket,server_side=True)
     threading.Thread(target=server.serve_forever,daemon=True).start()
-    h=proc([agent,"host","--listen","127.0.0.1:0","--directory","https://localhost:54361","--volatile","--codec","h264"],**env,NEXDESK_SYNTHETIC_SCROLL=str(motion),SSL_CERT_FILE=str(work/"ca.crt"))
+    codec=os.environ.get('QA_MOBILE_CODEC','h264');assert codec in ('h264','vp8')
+    out['codec_requested']=codec;out['relay_only']=os.environ.get('NEXDESK_ICE_RELAY_ONLY')=='1'
+    h=proc([agent,"host","--listen","127.0.0.1:0","--directory","https://localhost:54361","--volatile","--codec",codec],**env,NEXDESK_SYNTHETIC_SCROLL=str(motion),SSL_CERT_FILE=str(work/"ca.crt"))
     threading.Thread(target=host_events,daemon=True).start()
     if not agent_ready.wait(30): raise RuntimeError("local fixture did not register")
     if kind=="fixture":

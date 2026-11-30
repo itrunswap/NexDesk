@@ -8,7 +8,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - {os: ubuntu-24.04, platform: android}
+          - {os: macos-26, platform: ios}
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 65
@@ -46,9 +46,14 @@ jobs:
           sudo apt-get install -y clang-22 pkg-config libgtk-3-dev libsecret-1-dev libasound2-dev libpulse-dev libx11-dev libxtst-dev libxfixes-dev libxdamage-dev libxrandr-dev libxkbcommon-dev libgbm-dev libdrm-dev acl
           echo CC=clang-22 >> "$GITHUB_ENV"
           echo CXX=clang++-22 >> "$GITHUB_ENV"
-      - name: Check Android virtual device before building
-        if: runner.os == 'Linux'
-        run: bash tools/profile/boot-android.sh
+      - name: Set up a private relay and WebAssembly compiler for the simulator
+        if: runner.os == 'macOS'
+        run: |
+          LLVM=$(brew --prefix llvm)
+          if ! test -x "$LLVM/bin/clang"; then brew install llvm; fi
+          if ! command -v turnserver >/dev/null; then brew install coturn; fi
+          echo "CC_wasm32_unknown_unknown=$LLVM/bin/clang" >> "$GITHUB_ENV"
+          echo "AR_wasm32_unknown_unknown=$LLVM/bin/llvm-ar" >> "$GITHUB_ENV"
       - name: Build local media peer and web application
         env:
           MACOSX_DEPLOYMENT_TARGET: '12.0'
@@ -67,5 +72,7 @@ jobs:
         if: always()
         with:
           name: resource-${{ matrix.platform }}
-          path: out/*.json
+          path: |
+            out/ios.json
+            out/ios-vp8/ios.json
           retention-days: 7
