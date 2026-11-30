@@ -21,7 +21,7 @@ sed -i 's|mavenCentral()|maven { url = uri("https://maven-central.storage-downlo
 res=apps/desktop/android/app/src/main/res
 mkdir -p "$res/raw" "$res/xml"
 cp "$d/ca.crt" "$res/raw/qa_ca.crt"
-echo '<network-security-config><domain-config><domain>localhost</domain><trust-anchors><certificates src="@raw/qa_ca"/></trust-anchors></domain-config></network-security-config>' > "$res/xml/nexdesk_network.xml"
+echo '<network-security-config><domain-config cleartextTrafficPermitted="false"><domain includeSubdomains="false">localhost</domain><trust-anchors><certificates src="@raw/qa_ca"/></trust-anchors></domain-config></network-security-config>' > "$res/xml/nexdesk_network.xml"
 export NEXDESK_ANDROID_SIGNING_PROPERTIES="$d/qa-signing.properties"
 pass=$(openssl rand -hex 24)
 keytool -genkeypair -keystore "$d/qa-local.p12" -storetype PKCS12 -keyalg RSA -keysize 2048 -alias local-test -validity 7 -storepass "$pass" -keypass "$pass" -dname 'CN=NexDesk Disposable Android Emulator Test' >/dev/null
