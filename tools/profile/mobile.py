@@ -1,5 +1,5 @@
 """Profile the installed mobile client in a disposable simulator with a local authenticated peer."""
-import ctypes, http.client, http.server, json, os, platform, re, ssl, subprocess, sys, threading, time
+import ctypes, http.client, http.server, json, os, platform, re, select, socket, ssl, subprocess, sys, threading, time
 from pathlib import Path
 import psutil
 from collect import command, inventory
@@ -22,12 +22,31 @@ def adb(*args):return cli("adb","shell",*args)
 
 class Gateway(http.server.BaseHTTPRequestHandler):
     def log_message(self,*args):pass
+    def host_websocket(self):
+        with socket.create_connection(("127.0.0.1",sport),timeout=10) as upstream:
+            lines=["GET /api/v1/host HTTP/1.1",f"Host: 127.0.0.1:{sport}"]
+            for key in ("Connection","Upgrade","Sec-WebSocket-Key","Sec-WebSocket-Version","Sec-WebSocket-Protocol","Sec-WebSocket-Extensions"):
+                if key in self.headers:lines.append(f"{key}: {self.headers[key]}")
+            upstream.sendall(("\r\n".join(lines)+"\r\n\r\n").encode("ascii"))
+            ends=(self.connection,upstream)
+            self.close_connection=True
+            try:
+                while not done.is_set():
+                    ready,_,_=select.select(ends,[],[],1)
+                    if self.connection.pending() and self.connection not in ready:ready.append(self.connection)
+                    for caller in ready:
+                        block=caller.recv(65536)
+                        if not block:return
+                        (upstream if caller is self.connection else self.connection).sendall(block)
+            except (ConnectionError,ssl.SSLError,OSError):pass
     def reply(self,c,t,b):
         self.send_response(c);self.send_header("Content-Type",t);self.send_header("Content-Length",str(len(b)));self.end_headers()
         self.wfile.write(b)
     def route(self):
         body=self.rfile.read(int(self.headers.get("Content-Length") or 0))
         path=self.path.split("?",1)[0]
+        if path=="/api/v1/host" and self.headers.get("Upgrade","").lower()=="websocket":
+            return self.host_websocket()
         if path=="/qa/drive.js":
             return self.reply(200,"text/javascript",Path(__file__).with_name("mobile-drive.js").read_bytes())
         if path=="/qa/fixture":
@@ -71,14 +90,21 @@ def android_sample():
         if parts[1]=="dev.nexdesk.nexdesk_desktop": ids[parts[0]]="app"
         elif re.search(r'webview.*(?:sandboxed_process|privileged_process)',l,re.I):ids[parts[0]]="webview"
     vals={}
+    cpus={}
     for pid,name in ids.items():
         report=adb("dumpsys","meminfo",pid)
         match=re.search(r'TOTAL PSS:\s*([\d,]+)',report) or re.search(r'^\s*TOTAL\s+([\d,]+)',report,re.M)
         if match: vals[name]=vals.get(name,0)+int(match[1].replace(",",""))*1024
-    return vals
+        stat=adb("cat",f"/proc/{pid}/stat").rsplit(")",1)
+        if len(stat)==2:
+            fields=stat[1].split()
+            if len(fields)>12 and fields[11].isdecimal() and fields[12].isdecimal():
+                cpus[pid]=(int(fields[11])+int(fields[12]))/ticks
+    return vals,cpus
 
 def ios_sample():
     results={}
+    cpus={}
     for p in [app,*sim.children(recursive=True)]:
         if p.pid==app.pid and "app" in results:continue
         try:
@@ -87,20 +113,27 @@ def ios_sample():
             elif "com.apple.WebKit." in name:k=name
             else:continue
             buf=(ctypes.c_uint64*3)()
-            if lib.profile_memory(p.pid,buf)==0:results[k]=results.get(k,0)+int(buf[0])
+            if lib.profile_memory(p.pid,buf)==0:
+                results[k]=results.get(k,0)+int(buf[0])
+                usage=p.cpu_times();cpus[str(p.pid)]=usage.user+usage.system
         except psutil.Error:pass
-    return results
+    return results,cpus
 
 try:
     env={"NEXDESK_DATA_DIR":str(work/"temp-data"),"NEXDESK_CREDENTIAL_NAMESPACE":"isolated-mobile"}
     s=proc([signal],**env,NEXDESK_SIGNAL_LISTEN="127.0.0.1:0",NEXDESK_SIGNAL_DB=str(work/"directory.sqlite"),NEXDESK_WEB_ROOT=str(Path("apps/web/dist").resolve()),NEXDESK_SIGNAL_ORIGIN="https://localhost:54361")
     addr=json.loads(s.stdout.readline())["listen"];assert addr.startswith("127.0.0.1:");sport=int(addr.split(":")[-1])
-    h=proc([agent,"host","--listen","127.0.0.1:0","--directory","http://"+addr,"--volatile","--codec","h264"],**env,NEXDESK_SYNTHETIC_SCROLL=str(motion))
-    threading.Thread(target=host_events,daemon=True).start()
-    if not agent_ready.wait(25): raise RuntimeError("local fixture did not register")
     server=http.server.ThreadingHTTPServer(("127.0.0.1",54361),Gateway);context=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     context.load_cert_chain(str(work/"localhost.crt"),str(work/"localhost.key"));server.socket=context.wrap_socket(server.socket,server_side=True)
     threading.Thread(target=server.serve_forever,daemon=True).start()
+    h=proc([agent,"host","--listen","127.0.0.1:0","--directory","https://localhost:54361","--volatile","--codec","h264"],**env,NEXDESK_SYNTHETIC_SCROLL=str(motion),SSL_CERT_FILE=str(work/"ca.crt"))
+    threading.Thread(target=host_events,daemon=True).start()
+    if not agent_ready.wait(30): raise RuntimeError("local fixture did not register")
+    if kind=="fixture":
+        assert cfg.get("device") and cfg.get("identity") and cfg.get("code")
+        print("The ephemeral host authenticated through the local TLS origin.",flush=True)
+        out["complete"]=True
+        sys.exit(0)
     if kind=="ios":
         dylib=work/"rusage.dylib"
         subprocess.run(["clang","-dynamiclib",str(Path(__file__).with_name("memory.c")),"-o",str(dylib)],check=True)
@@ -108,16 +141,26 @@ try:
         result=cli("xcrun","simctl","launch",os.environ["SIM_DEVICE_FOR_QA"],"dev.nexdesk.nexdeskDesktop")
         app=psutil.Process(int(result.strip().split()[-1]))
         sim=next(p for p in app.parents() if p.name()=="launchd_sim")
+        out["guest"]={"kind":"iOS Simulator","build":"debug","model":cli("xcrun","simctl","getenv",os.environ["SIM_DEVICE_FOR_QA"],"SIMULATOR_MODEL_IDENTIFIER")}
+    elif kind=="web_fixture":
+        browser=proc([os.environ['NEXDESK_TEST_CHROME'],'--headless=new','--no-first-run','--no-default-browser-check',
+            '--user-data-dir='+str(work/'qa-browser'),'--ignore-certificate-errors-spki-list='+os.environ['NEXDESK_TEST_CERT_SPKI'],
+            '--window-size=500,900','https://localhost:54361/?client=mobile'])
     else:
+        clock_ticks=adb("getconf","CLK_TCK");ticks=int(clock_ticks) if clock_ticks.isdecimal() else 100
+        out["guest"]={"kind":"Android Emulator","build":"release","sdk":adb("getprop","ro.build.version.sdk"),"abi":adb("getprop","ro.product.cpu.abi")}
         print(adb("am","start","-n","dev.nexdesk.nexdesk_desktop/.MainActivity"),flush=True)
     until=time.monotonic()+155
     while time.monotonic()<until:
-        item=android_sample() if kind=="android" else ios_sample()
-        out["samples"].append({"at":int(time.time()*1000),"bytes_by_process":item})
+        memory,cpus=android_sample() if kind=="android" else ios_sample() if kind=="ios" else ({},{})
+        out["samples"].append({"at":int(time.time()*1000),"bytes_by_process":memory,"cpu_s":cpus})
         if done.wait(0.8):break
     out["complete"]=any(e.get("phase")=="done" for e in out["events"])
     if not out["complete"]:
         raise RuntimeError("mobile scenario incomplete")
+except Exception as exc:
+    out["events"].append({"failure":str(exc)[:160],"at":round(time.time()*1000)})
+    raise
 finally:
     Path(output).write_text(json.dumps(out),encoding="utf8")
     for child in reversed(children):
