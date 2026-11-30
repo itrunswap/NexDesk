@@ -9,7 +9,6 @@ jobs:
       matrix:
         include:
           - {os: ubuntu-24.04, platform: android}
-          - {os: macos-26, platform: ios}
     name: ${{ matrix.platform }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 65
@@ -47,14 +46,9 @@ jobs:
           sudo apt-get install -y clang-22 pkg-config libgtk-3-dev libsecret-1-dev libasound2-dev libpulse-dev libx11-dev libxtst-dev libxfixes-dev libxdamage-dev libxrandr-dev libxkbcommon-dev libgbm-dev libdrm-dev acl
           echo CC=clang-22 >> "$GITHUB_ENV"
           echo CXX=clang++-22 >> "$GITHUB_ENV"
-      - name: Use a WebAssembly-capable Clang on macOS
-        if: runner.os == 'macOS'
-        run: |
-          LLVM=$(brew --prefix llvm)
-          if ! test -x "$LLVM/bin/clang"; then brew install llvm; fi
-          echo "CC_wasm32_unknown_unknown=$LLVM/bin/clang" >> "$GITHUB_ENV"
-          echo "AR_wasm32_unknown_unknown=$LLVM/bin/llvm-ar" >> "$GITHUB_ENV"
-          "$LLVM/bin/clang" --print-targets | grep wasm32
+      - name: Check Android virtual device before building
+        if: runner.os == 'Linux'
+        run: bash tools/profile/boot-android.sh
       - name: Build local media peer and web application
         env:
           MACOSX_DEPLOYMENT_TARGET: '12.0'

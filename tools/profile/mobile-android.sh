@@ -35,15 +35,7 @@ for i in 1 2 3; do
   sleep 15
 done
 cd ../..
-sdkmanager 'system-images;android-35;google_apis;x86_64' >/dev/null
-printf 'no\n' | avdmanager create avd -n resources -k 'system-images;android-35;google_apis;x86_64' --force
-sudo setfacl -m "u:$USER:rw" /dev/kvm
-"$ANDROID_HOME/emulator/emulator" -avd resources -no-audio -no-window -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 3072 >"$d/emulator.log" 2>&1 &
-emu=$!
-trap 'kill "$emu" 2>/dev/null || true' EXIT
-adb wait-for-device
-for i in {1..100}; do test "$(adb shell getprop sys.boot_completed | tr -d '\r')" = 1 && break; sleep 2; done
-adb shell input keyevent 82
+timeout 20 adb wait-for-device
 adb install apps/desktop/build/app/outputs/flutter-apk/app-release.apk
 adb reverse tcp:54361 tcp:54361
 python tools/profile/mobile.py android target/release/nexdesk-agent target/release/nexdesk-signaling out/android.json
