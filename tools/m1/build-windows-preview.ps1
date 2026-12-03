@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)]
     [string]$FlutterRoot,
-    [ValidateSet('lib/main.dart', 'test_support/native_render_probe.dart')]
+    [ValidateSet('lib/main.dart', 'test_support/native_render_probe.dart', 'test_support/wall_render_probe.dart')]
     [string]$DartTarget = 'lib/main.dart',
     [ValidatePattern('^[a-zA-Z0-9-]+$')]
     [string]$DesktopBundle,
@@ -125,7 +125,7 @@ try {
     & rc.exe /nologo /I $runner /fo $resource $versionedResource
     Check-NativeExit 'Runner resources'
 
-    $cppFiles = @('flutter_window.cpp','main.cpp','preview_texture.cpp','utils.cpp','win32_window.cpp') |
+    $cppFiles = @('flutter_window.cpp','main.cpp','preview_texture.cpp','gpu_preview.cpp','utils.cpp','win32_window.cpp') |
         ForEach-Object { Join-Path $runner $_ }
     $cppFiles += Join-Path $desktop 'windows\flutter\generated_plugin_registrant.cc'
     $cppFiles += @('core_implementations.cc','standard_codec.cc','flutter_engine.cc','flutter_view_controller.cc','plugin_registrar.cc') |
@@ -141,7 +141,7 @@ try {
     $linkerArgs = @(
         '/link', '/SUBSYSTEM:WINDOWS', '/MANIFEST:EMBED', "/MANIFESTINPUT:$manifest",
         (Join-Path $engine 'flutter_windows.dll.lib'), 'user32.lib', 'gdi32.lib',
-        'dwmapi.lib', 'shell32.lib', 'ole32.lib', 'advapi32.lib'
+        'dwmapi.lib', 'shell32.lib', 'ole32.lib', 'advapi32.lib', 'd3d11.lib', 'dxgi.lib', 'd3dcompiler.lib'
     )
     & cl.exe @compilerArgs @cppFiles $resource @linkerArgs
     Check-NativeExit 'Native texture runner'

@@ -29,6 +29,9 @@ export type DesktopState = {
   width: number;
   height: number;
   notice: string;
+  hardware_encoding?: boolean;
+  capture_zero_copy?: boolean;
+  h264_profile_idc?: number;
 };
 
 export const Capability = {
@@ -79,12 +82,12 @@ class Channel {
   ) {
     channel.binaryType = "arraybuffer";
     channel.addEventListener("message", this.receive);
-    channel.addEventListener("close", this.shutdown);
+    channel.addEventListener("close", this.close);
   }
 
   private receive = (event: MessageEvent<unknown>) => {
     if (!(event.data instanceof ArrayBuffer)) {
-      this.shutdown();
+      this.close();
       return;
     }
     try {
@@ -93,20 +96,26 @@ class Channel {
         const serial = packet.id();
         const waiting = this.pending.get(serial);
         if (!waiting) return;
+        const message = JSON.parse(packet.message()) as Packet<unknown>;
+        const result =
+          "Err" in message
+            ? message.Err
+            : { value: message.Ok, data: packet.bytes() };
         this.pending.delete(serial);
         window.clearTimeout(waiting.timer);
-        const message = JSON.parse(packet.message()) as Packet<unknown>;
-        if ("Err" in message) waiting.fail(new Error(message.Err));
-        else waiting.accept({ value: message.Ok, data: packet.bytes() });
+        if (typeof result === "string") waiting.fail(new Error(result));
+        else waiting.accept(result);
       } finally {
         packet.free();
       }
     } catch {
-      this.shutdown();
+      this.close();
     }
   };
 
-  private shutdown = () => {
+  close = () => {
+    this.channel.removeEventListener("message", this.receive);
+    this.channel.removeEventListener("close", this.close);
     for (const waiting of this.pending.values()) {
       window.clearTimeout(waiting.timer);
       waiting.fail(new Error("会话通道已关闭。"));
@@ -148,11 +157,27 @@ class Channel {
       }
     });
   }
+
+  onOpen(callback: () => void) {
+    let active = true;
+    const ready = () => {
+      if (active) callback();
+    };
+    if (this.channel.readyState === "open") queueMicrotask(ready);
+    else this.channel.addEventListener("open", ready, { once: true });
+    return () => {
+      active = false;
+      this.channel.removeEventListener("open", ready);
+    };
+  }
 }
+
+type IceConfiguration = { servers: RTCIceServer[]; relay_only: boolean };
 
 type Route = {
   id: string;
-  ice: { servers: RTCIceServer[]; relay_only: boolean };
+  ice: IceConfiguration;
+  pairing?: number;
 };
 
 type Answer = {
@@ -205,7 +230,7 @@ async function post<T>(
       cache: "no-store",
       credentials: "omit",
       redirect: "error",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", "X-NexDesk-Pairing": "2" },
       body: JSON.stringify(body),
       signal: controller.signal,
     });
@@ -216,6 +241,7 @@ async function post<T>(
         404: "设备离线或设备 ID 不存在。",
         409: "被控端正忙，请稍后重试。",
         410: "协商已过期，请重新连接。",
+        426: "此目录要求认证后使用 TURN，请更新被控端和主控端。",
         429: "请求过于频繁，请稍后重试。",
         503: "服务或设备暂不可用。",
       };
@@ -266,13 +292,12 @@ function gather(peer: RTCPeerConnection, signal: AbortSignal): Promise<void> {
 }
 
 const iceUrl = /^(stuns?|turns?):[^\/@#\s]{1,250}$/u;
-function checkRoute(route: Route) {
+function checkIce(ice: IceConfiguration) {
   if (
-    !/^[A-Za-z0-9_-]{43}$/u.test(route.id) ||
-    !Array.isArray(route.ice.servers) ||
-    route.ice.servers.length > 8 ||
-    typeof route.ice.relay_only !== "boolean" ||
-    route.ice.servers.some(
+    !Array.isArray(ice.servers) ||
+    ice.servers.length > 8 ||
+    typeof ice.relay_only !== "boolean" ||
+    ice.servers.some(
       ({ urls, username, credential }) =>
         !Array.isArray(urls) ||
         urls.length === 0 ||
@@ -307,6 +332,7 @@ export class RemoteSession {
   readonly files: Channel;
   private latest?: DesktopState;
   private heartbeat?: number;
+  private openTimer?: number;
   private disconnectTimer?: number;
   private closed = false;
   private installed = false;
@@ -330,7 +356,7 @@ export class RemoteSession {
     this.files = new Channel(files, core);
     control.binaryType = "arraybuffer";
     control.addEventListener("open", () => {
-      clearTimeout(this.disconnectTimer);
+      clearTimeout(this.openTimer);
       this.send(ActionKind.Heartbeat);
       this.heartbeat = window.setInterval(
         () => this.send(ActionKind.Heartbeat),
@@ -345,7 +371,7 @@ export class RemoteSession {
         ) as { state?: DesktopState; ended?: number };
         if (reply.state) {
           this.latest = reply.state;
-          options.desktop(reply.state);
+          this.publishDesktop();
         } else
           this.close(reply.ended === 1 ? "被控端已撤销授权。" : "会话已结束。");
       } catch {
@@ -354,20 +380,45 @@ export class RemoteSession {
     });
     control.addEventListener("close", () => this.close("连接已中断。", true));
     peer.addEventListener("connectionstatechange", () => {
-      if (peer.connectionState === "failed") this.close("媒体连接中断。", true);
-      if (peer.connectionState === "connected")
+      if (this.closed) return;
+      if (peer.connectionState === "failed") {
+        this.close("媒体连接中断。", true);
+      } else if (
+        peer.connectionState === "connected" &&
+        this.disconnectTimer !== undefined
+      ) {
         clearTimeout(this.disconnectTimer);
-      if (peer.connectionState === "disconnected") {
-        clearTimeout(this.disconnectTimer);
+        this.disconnectTimer = undefined;
+        this.send(ActionKind.Heartbeat);
+        this.publishDesktop();
+      } else if (
+        peer.connectionState === "disconnected" &&
+        this.disconnectTimer === undefined
+      ) {
+        this.send(ActionKind.Release);
         this.disconnectTimer = window.setTimeout(
           () => this.close("网络连接中断。", true),
-          5_000,
+          14_000,
         );
+        this.publishDesktop();
       }
     });
-    this.disconnectTimer = window.setTimeout(
+    this.openTimer = window.setTimeout(
       () => this.close("媒体连接超时，请检查 ICE 和 TURN 配置。"),
       14_000,
+    );
+  }
+
+  private publishDesktop() {
+    if (!this.latest) return;
+    this.options.desktop(
+      this.disconnectTimer === undefined
+        ? this.latest
+        : {
+            ...this.latest,
+            can_input: false,
+            notice: "网络暂时中断，正在等待原连接恢复…",
+          },
     );
   }
 
@@ -392,21 +443,56 @@ export class RemoteSession {
         signal,
         10_000,
       );
-      checkRoute(route);
+      if (
+        !/^[A-Za-z0-9_-]{43}$/u.test(route.id) ||
+        (route.pairing !== undefined && route.pairing !== 2)
+      )
+        throw new Error("目录返回的连接配置无效。");
       const path = `/api/v1/sessions/${route.id}`;
-      const challenge = await post<unknown>(
+      const challenge = await post<{ proof_version?: number }>(
         `${path}/start`,
         JSON.parse(context.request()),
         signal,
         10_000,
       );
+      if (challenge.proof_version !== route.pairing)
+        throw new Error("被控端返回的配对版本无效。");
+      const previous = options.resume?.identity ?? readSaved(pin(device)) ?? "";
+      const proof = JSON.parse(
+        context.authenticate(JSON.stringify(challenge), previous),
+      ) as {
+        identity: string;
+        proof: unknown;
+      };
+      if (!previous && !(await options.trust(proof.identity))) {
+        throw new Error("未确认被控设备指纹。");
+      }
+      const scoped = route.pairing === 2;
+      const ice = scoped
+        ? await post<IceConfiguration>(
+            `${path}/authenticate`,
+            proof.proof,
+            signal,
+            10_000,
+          )
+        : route.ice;
+      checkIce(ice);
       peer = new RTCPeerConnection({
-        iceServers: route.ice.servers,
-        iceTransportPolicy: route.ice.relay_only ? "relay" : "all",
+        iceServers: ice.servers,
+        iceTransportPolicy: ice.relay_only ? "relay" : "all",
         bundlePolicy: "max-bundle",
       });
       const stream = new MediaStream();
-      peer.addEventListener("track", ({ track }) => stream.addTrack(track));
+      peer.addEventListener("track", ({ track, receiver }) => {
+        if (track.kind === "video" && "jitterBufferTarget" in receiver) {
+          try {
+            receiver.jitterBufferTarget = 0;
+          } catch {
+            // Some embedded browsers expose a read-only playout target.
+          }
+        }
+        stream.addTrack(track);
+      });
       peer.addTransceiver("video", { direction: "recvonly" });
       if (capabilities & Capability.Audio) {
         peer.addTransceiver("audio", { direction: "recvonly" });
@@ -433,11 +519,8 @@ export class RemoteSession {
       const sdp = peer.localDescription?.sdp;
       if (!sdp?.includes("\na=candidate:"))
         throw new Error("未获得 ICE 地址，请检查本机网络与 TURN。");
-      const previous = options.resume?.identity ?? readSaved(pin(device)) ?? "";
-      const proof = JSON.parse(
-        context.confirm(
-          JSON.stringify(challenge),
-          previous,
+      const description: unknown = JSON.parse(
+        context.offer(
           JSON.stringify({
             sdp,
             request_input: options.input,
@@ -445,15 +528,13 @@ export class RemoteSession {
             capabilities,
             remote: { device, origin },
           }),
+          scoped,
         ),
-      ) as { identity: string; confirmation: unknown };
-      if (!previous && !(await options.trust(proof.identity))) {
-        throw new Error("未确认被控设备指纹。");
-      }
+      );
       options.status(options.resume ? "验证原会话授权" : "等待被控电脑同意");
       const reply = await post<{ answer: string }>(
         `${path}/finish`,
-        proof.confirmation,
+        description,
         signal,
         45_000,
       );
@@ -514,38 +595,69 @@ export class RemoteSession {
     )
       return false;
     if (
+      this.disconnectTimer !== undefined &&
+      (kind === ActionKind.Select ||
+        (kind >= ActionKind.Move && kind <= ActionKind.Key))
+    )
+      return false;
+    if (
       kind >= ActionKind.Move &&
       kind <= ActionKind.Key &&
       (!this.foreground || !this.latest?.can_input || this.grant !== "control")
     )
       return false;
-    this.control.send(
-      this.core
-        .control_packet(
-          JSON.stringify({
-            kind,
-            generation: this.latest?.generation ?? 0,
-            x: 0,
-            y: 0,
-            code: 0,
-            down: false,
-            display: "",
-            ...fields,
-          }),
-        )
-        .slice(),
-    );
+    try {
+      this.control.send(
+        this.core
+          .control_packet(
+            JSON.stringify({
+              kind,
+              generation: this.latest?.generation ?? 0,
+              x: 0,
+              y: 0,
+              code: 0,
+              down: false,
+              display: "",
+              video_visible:
+                kind === ActionKind.Heartbeat ? this.foreground : undefined,
+              ...fields,
+            }),
+          )
+          .slice(),
+      );
+    } catch {
+      return false;
+    }
     return true;
   }
 
   setForeground(foreground: boolean) {
     if (!foreground && this.foreground) this.send(ActionKind.Release);
     this.foreground = foreground;
-    if (foreground) this.send(ActionKind.Heartbeat);
+    this.send(ActionKind.Heartbeat);
   }
 
   async network(): Promise<string> {
     const stats = await this.peer.getStats();
+    const video = [...stats.values()].find(
+      (entry) =>
+        entry.type === "inbound-rtp" &&
+        entry.kind === "video" &&
+        entry.frameWidth > 0 &&
+        entry.frameHeight > 0,
+    );
+    const codec = video && stats.get(video.codecId)?.mimeType?.split("/")[1];
+    const decoded = video
+      ? [
+          `${video.frameWidth} × ${video.frameHeight}`,
+          codec,
+          video.framesPerSecond
+            ? `${Math.round(video.framesPerSecond)} FPS`
+            : "",
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "";
     for (const record of stats.values()) {
       if (record.type !== "transport" || !record.selectedCandidatePairId)
         continue;
@@ -558,13 +670,34 @@ export class RemoteSession {
       const relay = candidates.some(
         (entry) => entry?.candidateType === "relay",
       );
+      const local = candidates[0];
+      const turn =
+        local?.candidateType === "relay" &&
+        ["udp", "tcp", "tls"].includes(local.relayProtocol)
+          ? `本端到 TURN ${String(local.relayProtocol).toUpperCase()}`
+          : "";
       const rtt =
         typeof pair.currentRoundTripTime === "number"
           ? ` · RTT ${Math.round(pair.currentRoundTripTime * 1000)} ms`
           : "";
-      return (relay ? "TURN 中继" : "直连") + rtt;
+      const source =
+        this.latest?.width && this.latest.height
+          ? `远端桌面 ${this.latest.width} × ${this.latest.height}`
+          : "";
+      return [
+        (relay ? "TURN 中继" : "直连") + rtt,
+        turn,
+        source,
+        decoded && "实收 " + decoded,
+      ]
+        .filter(Boolean)
+        .join(" · ");
     }
-    return "";
+    return decoded;
+  }
+
+  get qualityKey() {
+    return `nexdesk:quality:v1:${this.options.device}:${this.identity}`;
   }
 
   rememberedMode(display: string, choices: DisplayMode[]) {
@@ -573,7 +706,12 @@ export class RemoteSession {
   }
 
   rememberMode(display: string, mode: DisplayMode) {
-    localStorage.setItem(this.modeKey(display), JSON.stringify(mode));
+    try {
+      localStorage.setItem(this.modeKey(display), JSON.stringify(mode));
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   private modeKey(display: string) {
@@ -586,7 +724,10 @@ export class RemoteSession {
     this.send(ActionKind.Release);
     if (!recover) this.send(ActionKind.Close);
     clearInterval(this.heartbeat);
+    clearTimeout(this.openTimer);
     clearTimeout(this.disconnectTimer);
+    this.collaboration.close();
+    this.files.close();
     for (const track of this.stream.getTracks()) track.stop();
     this.peer.close();
     if (this.installed) {

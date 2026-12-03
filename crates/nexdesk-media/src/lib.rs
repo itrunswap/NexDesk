@@ -2,24 +2,40 @@
 
 mod capture;
 mod channel;
+mod cursor;
 #[allow(unsafe_code)]
 mod desktop_capture;
+#[cfg(any(target_os = "windows", target_os = "macos"))]
+#[allow(unsafe_code)]
+mod event_capture;
+mod h264;
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+mod mac_pixels;
 mod peer;
+mod pixels;
 mod quality;
+#[allow(unsafe_code)]
+mod sdr;
 mod sound;
+mod still;
+mod text_detail;
 #[cfg(target_os = "windows")]
 #[allow(unsafe_code)]
 mod windows_h264;
 
 pub use capture::{
-    CaptureKind, CaptureRegion, CaptureSourceInfo, CaptureStatus, CaptureTarget, capture_sources,
+    CaptureKind, CaptureRegion, CaptureSourceInfo, CaptureStatus, CaptureTarget,
+    GpuCaptureFallback, capture_sources,
 };
 pub use channel::{CONTROL_PACKET_LIMIT, ControlPipe};
+pub use libwebrtc::peer_connection::PeerConnectionState;
 pub use libwebrtc::peer_connection_factory::IceServer;
 pub use peer::{
     Codec, ControllerOffer, DesktopMediaSettings, DesktopPipes, EncodingPreference, HostMedia,
-    HostPeer, IceOptions, IcePathStats, MediaConfig, MediaStats, PixelFrame, VideoLimitation, View,
+    HostPeer, IceOptions, IcePathStats, MediaConfig, MediaStats, VideoLimitation, View,
 };
+pub use pixels::{FramePixels, PixelFrame};
 pub use quality::{FrameSize, Preset, Quality, ResolutionLimit};
 pub use sound::{ReceivedSound, SoundStatus};
 

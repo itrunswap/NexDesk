@@ -63,53 +63,56 @@ pub(crate) async fn run(target: Target) -> Result<()> {
         .spawn(move || {
             let mut terminal = io::stdin().lock();
             let mut bytes = Zeroizing::new(Vec::with_capacity(INPUT_LIMIT as usize));
-            loop {
-                bytes.clear();
-                let count = terminal
-                    .by_ref()
-                    .take(INPUT_LIMIT + 1)
-                    .read_until(b'\n', &mut bytes);
-                if !matches!(count, Ok(n) if n > 0 && n <= INPUT_LIMIT as usize) {
-                    break;
-                }
-                let command = serde_json::from_slice::<Command>(&bytes);
-                bytes.as_mut_slice().fill(0);
-                let Ok(command) = command else { break };
-                if send.blocking_send(command).is_err() {
+            while let Some(command) = read_command(&mut terminal, &mut bytes).transpose() {
+                let terminate = command.is_err();
+                if send.blocking_send(command).is_err() || terminate {
                     break;
                 }
             }
         })?;
     emit(json!({"event":"ready","version":VERSION}))?;
-    let Some(Command::Start {
-        version: VERSION,
-        code,
-        mut cols,
-        mut rows,
-    }) = tokio::time::timeout(Duration::from_secs(30), commands.recv()).await?
-    else {
-        return Ok(());
+    let start = tokio::time::timeout(Duration::from_secs(30), commands.recv())
+        .await?
+        .transpose()?;
+    let (code, mut cols, mut rows) = match start {
+        Some(Command::Start {
+            version: VERSION,
+            code,
+            cols,
+            rows,
+        }) => (Zeroizing::new(code), cols, rows),
+        None | Some(Command::Close) => return Ok(()),
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bridge start").into()),
     };
-    let code = Zeroizing::new(code);
     let secret = AccessCode::parse(code.as_bytes())?;
     drop(code);
-    let mut live = Live::new(
-        target
-            .connect(
-                secret,
-                async |identity| {
-                    emit(json!({"event":"identity","fingerprint":identity.to_string()})).is_ok()
-                        && matches!(
-                            tokio::time::timeout(Duration::from_secs(25), commands.recv()).await,
-                            Ok(Some(Command::Trust { accept: true }))
-                        )
-                },
-                || {
-                    let _ = emit(json!({"event":"waiting"}));
-                },
-            )
-            .await?,
-    )?;
+    let mut trust_error = None;
+    let connected = target
+        .connect(
+            secret,
+            async |identity| {
+                let decision = async {
+                    emit(json!({"event":"identity","fingerprint":identity.to_string()}))?;
+                    wait_for_trust(&mut commands, &mut cols, &mut rows).await
+                }
+                .await;
+                match decision {
+                    Ok(accepted) => accepted,
+                    Err(error) => {
+                        trust_error = Some(error);
+                        false
+                    }
+                }
+            },
+            || {
+                let _ = emit(json!({"event":"waiting"}));
+            },
+        )
+        .await;
+    if let Some(error) = trust_error {
+        return Err(error.into());
+    }
+    let mut live = Live::new(connected?)?;
     emit(json!({"event":"connected","can_control":live.can_control}))?;
     let mut heartbeats = tokio::time::interval(Duration::from_millis(650));
     let mut last = tokio::time::Instant::now() - Duration::from_secs(1);
@@ -133,13 +136,16 @@ pub(crate) async fn run(target: Target) -> Result<()> {
                     let Some(frame) = frame? else { break };
                     if last.elapsed() >= Duration::from_millis(180) {
                         last = tokio::time::Instant::now();
-                        let (image, next) = bridge_image(&frame, live.viewport, cols, rows);
+                        let Some((image, next)) = bridge_image(&frame, live.viewport, cols, rows) else {
+                            layout = None;
+                            continue;
+                        };
                         layout = Some(next);
                         sequence += 1;
                         emit(json!({"event":"frame","sequence":sequence,"lines":image}))?;
                     }
                 }
-                command = commands.recv() => match command {
+                command = commands.recv() => match command.transpose()? {
                     Some(Command::Size { cols: width, rows: height }) => {
                         live.release();
                         cols = width;
@@ -180,9 +186,87 @@ pub(crate) async fn run(target: Target) -> Result<()> {
     result
 }
 
+fn read_command(input: &mut impl BufRead, bytes: &mut Vec<u8>) -> io::Result<Option<Command>> {
+    bytes.clear();
+    let result = match input.take(INPUT_LIMIT + 1).read_until(b'\n', bytes) {
+        Ok(0) => Ok(None),
+        Ok(count) if count <= INPUT_LIMIT as usize => serde_json::from_slice(bytes)
+            .map(Some)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid bridge JSON")),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "bridge input exceeds limit",
+        )),
+        Err(error) => Err(error),
+    };
+    bytes.fill(0);
+    result
+}
+
+async fn wait_for_trust(
+    commands: &mut mpsc::Receiver<io::Result<Command>>,
+    cols: &mut u16,
+    rows: &mut u16,
+) -> io::Result<bool> {
+    let wait = async {
+        loop {
+            match commands.recv().await.transpose()? {
+                Some(Command::Trust { accept }) => return Ok(accept),
+                None | Some(Command::Close) => return Ok(false),
+                Some(Command::Size {
+                    cols: width,
+                    rows: height,
+                }) => {
+                    *cols = width;
+                    *rows = height;
+                }
+                Some(_) => {}
+            }
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(25), wait)
+        .await
+        .unwrap_or(Ok(false))
+}
+
 fn emit(value: Value) -> io::Result<()> {
     let mut output = io::stdout().lock();
     serde_json::to_writer(&mut output, &value)?;
     output.write_all(b"\n")?;
     output.flush()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distinguishes_bad_input_from_eof_and_erases_input_buffer() {
+        let mut bytes = Vec::new();
+        assert!(matches!(read_command(&mut &b""[..], &mut bytes), Ok(None)));
+        assert!(matches!(
+            read_command(&mut &b"{invalid}\n"[..], &mut bytes),
+            Err(error) if error.kind() == io::ErrorKind::InvalidData
+        ));
+        assert!(bytes.iter().all(|byte| *byte == 0));
+    }
+
+    #[tokio::test]
+    async fn viewport_updates_do_not_interrupt_identity_confirmation() -> io::Result<()> {
+        let (send, mut commands) = mpsc::channel(4);
+        send.try_send(Ok(Command::Size {
+            cols: 100,
+            rows: 34,
+        }))
+        .ok()
+        .unwrap();
+        send.try_send(Ok(Command::Release)).ok().unwrap();
+        send.try_send(Ok(Command::Trust { accept: true }))
+            .ok()
+            .unwrap();
+        let (mut cols, mut rows) = (80, 24);
+        assert!(wait_for_trust(&mut commands, &mut cols, &mut rows).await?);
+        assert_eq!((cols, rows), (100, 34));
+        Ok(())
+    }
 }

@@ -5,26 +5,34 @@ use std::{
     ptr,
     sync::{Arc, Mutex, atomic::Ordering::Relaxed},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nexdesk_core::{DeviceId, LanEndpoint};
 use nexdesk_directory::{DirectoryClient, ServerOrigin};
+use nexdesk_media::PeerConnectionState;
 use nexdesk_session::{
     ConnectedDesktop, DesktopRequest, SessionError,
     collaboration::Capabilities,
-    connect_desktop, connect_routed,
-    control::{Action, ActionKind, ControlMessage, DesktopState, EndReason, Grant},
+    connect_desktop, connect_via_directory,
+    control::{
+        Action, ActionKind, ControlMessage, DesktopState, EndReason, Grant, INPUT_SILENCE,
+        RECOVERY_GRACE,
+    },
     controller::ControllerIdentity,
-    pairing::{AccessCode, HostIdentity, PairingError},
+    pairing::{ConnectionSecret, CredentialKind, HostIdentity, PairingError},
 };
-use nexdesk_store::{DesktopPreferences, HostPreferences, Store, StoreError, controller_key};
+use nexdesk_store::{
+    DesktopPreferences, HostPreferences, SessionPreset, Store, StoreError, WorkspacePreferences,
+    WorkspaceProxy, controller_key,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot, watch};
+use zeroize::Zeroizing;
 
 use crate::{
-    collaboration::{Context, Operation},
+    collaboration::{Context, DesktopMetrics, Operation, RecoveryStage},
     input_text,
     preview::{self, BUSY, HOST_CHANGED, MEDIA_FAILED, REJECTED, STOPPED, UNREACHABLE, Viewer},
 };
@@ -41,15 +49,21 @@ const DEVICE_OFFLINE: u32 = 17;
 const DIRECTORY_UNAVAILABLE: u32 = 18;
 const RELAY_UNAVAILABLE: u32 = 19;
 const DEVICE_KEY_UNAVAILABLE: u32 = 20;
+const SAVED_CREDENTIAL_UNAVAILABLE: u32 = 21;
+const PROTOCOL_UPGRADE: u32 = 22;
 const MAX_OUTPUT: usize = 64 * 1024;
 const DEVICE_AUTHORIZATION: u32 = 8;
 const AUTO_CONFIRM_IDENTITY: u32 = 16;
+const SECURITY_PASSWORD: u32 = 32;
+const RENDERS_SYSTEM_CURSOR: u32 = 64;
 
 pub(crate) struct DesktopContext {
-    actions: mpsc::Sender<Action>,
+    actions: mpsc::Sender<QueuedAction>,
     trusted: watch::Sender<bool>,
     release: watch::Sender<u64>,
+    video_visible: watch::Sender<bool>,
     info: Mutex<DesktopInfo>,
+    pub(crate) cursor: Mutex<crate::cursor::CursorPorts>,
     collaboration: Option<Arc<Context>>,
 }
 
@@ -57,17 +71,32 @@ pub(crate) struct DesktopContext {
 struct DesktopInfo {
     identity: Option<String>,
     desktop: DesktopState,
+    media_interrupted: bool,
     storage_failed: bool,
+    saved_credentials: Option<bool>,
+}
+
+#[derive(Serialize)]
+struct DesktopSnapshot<'a> {
+    #[serde(flatten)]
+    info: &'a DesktopInfo,
+    #[serde(flatten)]
+    metrics: DesktopMetrics,
+    os: &'a str,
+    app_version: &'a str,
+    render_backend: Option<&'static str>,
+    render_ms: Option<f64>,
 }
 
 struct ConnectOptions {
     target: Target,
-    code: Option<AccessCode>,
+    code: Option<ConnectionSecret>,
     remember: bool,
     control: bool,
     capabilities: Option<Capabilities>,
     device_authorization: bool,
     auto_confirm_identity: bool,
+    renders_system_cursor: bool,
     force_relay: bool,
 }
 
@@ -91,10 +120,13 @@ impl Target {
         }
     }
 
-    fn remembered(&self, store: &Store) -> Result<Option<(HostIdentity, AccessCode)>, StoreError> {
+    fn remembered(
+        &self,
+        store: &Store,
+    ) -> Result<Option<(HostIdentity, ConnectionSecret)>, StoreError> {
         match self {
-            Self::Lan(address) => store.remembered(*address),
-            Self::Directory(origin, device) => store.directory_code(origin, device),
+            Self::Lan(address) => store.remembered_secret(*address),
+            Self::Directory(origin, device) => store.directory_secret(origin, device),
         }
     }
 
@@ -102,21 +134,45 @@ impl Target {
         &self,
         store: &Store,
         identity: HostIdentity,
-        code: Option<&AccessCode>,
-    ) -> Result<(), StoreError> {
+        code: Option<&ConnectionSecret>,
+    ) -> Result<bool, StoreError> {
         match self {
-            Self::Lan(address) => store.connected(*address, identity, code),
+            Self::Lan(address) => store.connected_secret(*address, identity, code),
             Self::Directory(origin, device) => {
-                store.directory_connected(origin, device, identity, code)
+                store.directory_connected_secret(origin, device, identity, code)
             }
         }
     }
 }
 
+struct QueuedAction {
+    release_epoch: u64,
+    action: Action,
+}
+
+impl QueuedAction {
+    fn after_release(
+        self,
+        epoch: &mut watch::Receiver<u64>,
+        send_release: impl FnOnce(),
+    ) -> Option<Action> {
+        let current = epoch.borrow_and_update();
+        // A release can arrive between polling the priority branch and receiving this action.
+        if current.has_changed() {
+            send_release();
+        }
+        // Losing keyboard focus invalidates queued input. A monitor selection
+        // carries its own capture generation and remains valid across releases.
+        (self.release_epoch == *current || self.action.kind() == ActionKind::Select)
+            .then_some(self.action)
+    }
+}
+
 struct Commands {
-    actions: mpsc::Receiver<Action>,
+    actions: mpsc::Receiver<QueuedAction>,
     trusted: watch::Receiver<bool>,
     release: watch::Receiver<u64>,
+    video_visible: watch::Receiver<bool>,
     cancel: oneshot::Receiver<()>,
     collaboration: Option<mpsc::Receiver<(u64, Operation)>>,
 }
@@ -132,13 +188,15 @@ pub unsafe extern "C" fn nexdesk_m2_connect(
     code_len: usize,
     flags: u32,
 ) -> u64 {
-    // SAFETY: Both buffers are borrowed only during argument validation.
-    let (Ok(address), Ok(code)) = (unsafe { input_text(address, address_len) }, unsafe {
-        input_text(code, code_len)
-    }) else {
-        return 0;
-    };
-    connect_viewer(address, port, code, flags, None)
+    crate::ffi_guard(0, || {
+        // SAFETY: Both buffers are borrowed only during argument validation.
+        let (Ok(address), Ok(code)) = (unsafe { input_text(address, address_len) }, unsafe {
+            input_text(code, code_len)
+        }) else {
+            return 0;
+        };
+        connect_viewer(address, port, code, flags, None)
+    })
 }
 
 /// # Safety
@@ -153,16 +211,18 @@ pub unsafe extern "C" fn nexdesk_m3_connect(
     flags: u32,
     capabilities: u32,
 ) -> u64 {
-    // SAFETY: Both buffers are borrowed for this call only.
-    let (Ok(address), Ok(code)) = (unsafe { input_text(address, address_len) }, unsafe {
-        input_text(code, code_len)
-    }) else {
-        return 0;
-    };
-    let Some(capabilities) = Capabilities::from_bits(capabilities) else {
-        return 0;
-    };
-    connect_viewer(address, port, code, flags, Some(capabilities))
+    crate::ffi_guard(0, || {
+        // SAFETY: Both buffers are borrowed for this call only.
+        let (Ok(address), Ok(code)) = (unsafe { input_text(address, address_len) }, unsafe {
+            input_text(code, code_len)
+        }) else {
+            return 0;
+        };
+        let Some(capabilities) = Capabilities::from_bits(capabilities) else {
+            return 0;
+        };
+        connect_viewer(address, port, code, flags, Some(capabilities))
+    })
 }
 
 #[derive(Deserialize)]
@@ -181,29 +241,31 @@ struct DirectoryConnect<'a> {
 /// `request` must borrow `length` readable bytes for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nexdesk_m4_connect(request: *const u8, length: usize) -> u64 {
-    if request.is_null() || !(1..=2048).contains(&length) {
-        return 0;
-    }
-    // SAFETY: The caller provides the immutable request for the duration of this call.
-    let Ok(options) = serde_json::from_slice::<DirectoryConnect>(unsafe {
-        std::slice::from_raw_parts(request, length)
-    }) else {
-        return 0;
-    };
-    let (Ok(origin), Ok(device), Some(capabilities)) = (
-        options.origin.parse(),
-        options.device.parse(),
-        Capabilities::from_bits(options.capabilities),
-    ) else {
-        return 0;
-    };
-    start_viewer(
-        Target::Directory(origin, device),
-        options.code,
-        options.flags,
-        Some(capabilities),
-        options.force_relay,
-    )
+    crate::ffi_guard(0, || {
+        if request.is_null() || !(1..=2048).contains(&length) {
+            return 0;
+        }
+        // SAFETY: The caller provides the immutable request for the duration of this call.
+        let Ok(options) = serde_json::from_slice::<DirectoryConnect>(unsafe {
+            std::slice::from_raw_parts(request, length)
+        }) else {
+            return 0;
+        };
+        let (Ok(origin), Ok(device), Some(capabilities)) = (
+            options.origin.parse(),
+            options.device.parse(),
+            Capabilities::from_bits(options.capabilities),
+        ) else {
+            return 0;
+        };
+        start_viewer(
+            Target::Directory(origin, device),
+            options.code,
+            options.flags,
+            Some(capabilities),
+            options.force_relay,
+        )
+    })
 }
 
 fn connect_viewer(
@@ -232,7 +294,7 @@ fn start_viewer(
     capabilities: Option<Capabilities>,
     force_relay: bool,
 ) -> u64 {
-    if flags & !(15 | AUTO_CONFIRM_IDENTITY) != 0
+    if flags & !(15 | AUTO_CONFIRM_IDENTITY | SECURITY_PASSWORD | RENDERS_SYSTEM_CURSOR) != 0
         || flags & DEVICE_AUTHORIZATION != 0 && capabilities.is_none()
     {
         return 0;
@@ -240,7 +302,12 @@ fn start_viewer(
     let manual = if code.is_empty() && flags & 4 != 0 {
         None
     } else {
-        let Ok(code) = AccessCode::parse(code.as_bytes()) else {
+        let kind = if flags & SECURITY_PASSWORD == 0 {
+            CredentialKind::Temporary
+        } else {
+            CredentialKind::Security
+        };
+        let Ok(code) = ConnectionSecret::parse(code.as_bytes(), kind) else {
             return 0;
         };
         Some(code)
@@ -253,11 +320,13 @@ fn start_viewer(
         capabilities,
         device_authorization: flags & DEVICE_AUTHORIZATION != 0,
         auto_confirm_identity: flags & AUTO_CONFIRM_IDENTITY != 0,
+        renders_system_cursor: flags & RENDERS_SYSTEM_CURSOR != 0,
         force_relay,
     };
     let (actions, receive_actions) = mpsc::channel(96);
     let (trusted, trust) = watch::channel(false);
     let (release, release_requests) = watch::channel(0);
+    let (video_visible, visibility) = watch::channel(true);
     let (cancel, canceled) = oneshot::channel();
     let (collaboration, operations) = match capabilities {
         Some(_) => {
@@ -270,7 +339,9 @@ fn start_viewer(
         actions,
         trusted,
         release,
+        video_visible,
         info: Mutex::new(DesktopInfo::default()),
+        cursor: Mutex::default(),
         collaboration,
     };
     let Some((id, viewer)) = Viewer::create(Some(state), cancel) else {
@@ -280,6 +351,7 @@ fn start_viewer(
         actions: receive_actions,
         trusted: trust,
         release: release_requests,
+        video_visible: visibility,
         cancel: canceled,
         collaboration: operations,
     };
@@ -294,11 +366,12 @@ fn start_viewer(
                     runtime.block_on(run(&viewer, options, commands))
                 });
             let outcome = match status {
-                CREDENTIALS => "credentials",
+                CREDENTIALS | SAVED_CREDENTIAL_UNAVAILABLE => "credentials",
                 UNREACHABLE => "unreachable",
                 DEVICE_OFFLINE => "device_offline",
                 DIRECTORY_UNAVAILABLE => "directory_unavailable",
                 RELAY_UNAVAILABLE => "relay_unavailable",
+                PROTOCOL_UPGRADE => "protocol_upgrade",
                 DEVICE_KEY_UNAVAILABLE => "device_authorization_unavailable",
                 HOST_CHANGED => "identity",
                 BUSY => "busy",
@@ -325,17 +398,37 @@ pub(crate) fn viewer_context(id: u64) -> Option<Arc<Context>> {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn nexdesk_m2_trust(id: u64) -> bool {
-    if preview::nexdesk_m1_status(id) != VERIFY_IDENTITY {
-        return false;
-    }
-    preview::lookup(id)
-        .and_then(|viewer| {
-            viewer
-                .desktop
-                .as_ref()
-                .map(|desktop| desktop.trusted.send(true).is_ok())
-        })
-        .unwrap_or(false)
+    crate::ffi_guard(false, || {
+        if preview::nexdesk_m1_status(id) != VERIFY_IDENTITY {
+            return false;
+        }
+        preview::lookup(id)
+            .and_then(|viewer| {
+                viewer
+                    .desktop
+                    .as_ref()
+                    .map(|desktop| desktop.trusted.send(true).is_ok())
+            })
+            .unwrap_or(false)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn nexdesk_m2_video_visible(id: u64, visible: bool) -> bool {
+    crate::ffi_guard(false, || {
+        let Some(viewer) = preview::lookup(id) else {
+            return false;
+        };
+        let Some(desktop) = &viewer.desktop else {
+            return false;
+        };
+        desktop.video_visible.send_if_modified(|current| {
+            let changed = *current != visible;
+            *current = visible;
+            changed
+        });
+        true
+    })
 }
 
 /// # Safety
@@ -352,67 +445,94 @@ pub unsafe extern "C" fn nexdesk_m2_action(
     display: *const u8,
     length: usize,
 ) -> bool {
-    let Some(viewer) = preview::lookup(id) else {
-        return false;
-    };
-    let Some(desktop) = &viewer.desktop else {
-        return false;
-    };
-    if kind == ActionKind::Release as i32 {
+    crate::ffi_guard(false, || {
+        let Some(viewer) = preview::lookup(id) else {
+            return false;
+        };
+        let Some(desktop) = &viewer.desktop else {
+            return false;
+        };
+        if kind == ActionKind::Release as i32 {
+            desktop
+                .release
+                .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+            return true;
+        }
+        // SAFETY: No borrowed pointer survives the current call.
+        let Ok(display) = (unsafe { input_text(display, length) }) else {
+            return false;
+        };
+        let action = Action {
+            kind,
+            generation,
+            x,
+            y,
+            code,
+            down,
+            display: display.to_owned(),
+            video_visible: None,
+            pointer: None,
+        };
+        if !action.valid()
+            || !matches!(
+                action.kind(),
+                ActionKind::Select
+                    | ActionKind::Move
+                    | ActionKind::Button
+                    | ActionKind::Wheel
+                    | ActionKind::Key
+            )
+        {
+            return false;
+        }
+        let release_epoch = *desktop.release.borrow();
+        if desktop
+            .actions
+            .try_send(QueuedAction {
+                release_epoch,
+                action,
+            })
+            .is_ok()
+        {
+            return true;
+        }
         desktop
             .release
             .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-        return true;
-    }
-    // SAFETY: No borrowed pointer survives the current call.
-    let Ok(display) = (unsafe { input_text(display, length) }) else {
-        return false;
-    };
-    let action = Action {
-        kind,
-        generation,
-        x,
-        y,
-        code,
-        down,
-        display: display.to_owned(),
-    };
-    if !action.valid()
-        || !matches!(
-            action.kind(),
-            ActionKind::Select
-                | ActionKind::Move
-                | ActionKind::Button
-                | ActionKind::Wheel
-                | ActionKind::Key
-        )
-    {
-        return false;
-    }
-    if desktop.actions.try_send(action).is_ok() {
-        return true;
-    }
-    desktop
-        .release
-        .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
-    false
+        false
+    })
 }
 
 /// # Safety
 /// `output` must provide `capacity` writable bytes for the duration of this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nexdesk_m2_info(id: u64, output: *mut u8, capacity: usize) -> usize {
-    let Some(viewer) = preview::lookup(id) else {
-        return 0;
-    };
-    let Some(desktop) = &viewer.desktop else {
-        return 0;
-    };
-    let Ok(info) = desktop.info.lock() else {
-        return 0;
-    };
-    // SAFETY: The output belongs to the caller and is never retained.
-    unsafe { write_json(&*info, output, capacity) }
+    crate::ffi_guard(0, || {
+        let Some(viewer) = preview::lookup(id) else {
+            return 0;
+        };
+        let Some(desktop) = &viewer.desktop else {
+            return 0;
+        };
+        let metrics = desktop
+            .collaboration
+            .as_ref()
+            .map_or_else(DesktopMetrics::default, |context| context.desktop_metrics());
+        let Ok(info) = desktop.info.lock() else {
+            return 0;
+        };
+        let (render_backend, render_ms) = viewer.render_metrics();
+        let snapshot = DesktopSnapshot {
+            info: &info,
+            metrics,
+            os: &info.desktop.os,
+            app_version: &info.desktop.app_version,
+            render_backend,
+            render_ms,
+        };
+        // SAFETY: The output belongs to the caller and is never retained.
+        unsafe { write_json(&snapshot, output, capacity) }
+    })
 }
 
 async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -> u32 {
@@ -439,27 +559,23 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
     let (code, mut pin) = if let Some(code) = options.code {
         (code, pin)
     } else {
-        let Some((pin, code)) = stored
-            .as_ref()
-            .ok()
-            .and_then(|store| options.target.remembered(store).ok())
-            .flatten()
-        else {
-            return CREDENTIALS;
+        let (pin, code) = match stored.as_ref() {
+            Ok(store) => match options.target.remembered(store) {
+                Ok(Some(saved)) => saved,
+                Ok(None) => return CREDENTIALS,
+                Err(_) => return SAVED_CREDENTIAL_UNAVAILABLE,
+            },
+            Err(_) => return SAVED_CREDENTIAL_UNAVAILABLE,
         };
         (code, Some(pin))
     };
     let mut resume = None;
-    let mut sequence = 0;
-    let mut reconnects = 0usize;
+    let mut retries = ReconnectBudget::default();
     let mut noted = false;
     let mut control = options.control;
     let mut capabilities = options.capabilities;
     loop {
-        let next_code = match AccessCode::parse(code.as_bytes()) {
-            Ok(code) => code,
-            Err(_) => return CREDENTIALS,
-        };
+        let next_code = code.clone();
         let renewing = resume.is_some();
         let trusted = &mut commands.trusted;
         let connection = async {
@@ -471,6 +587,7 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                 capabilities,
                 controller: controller.as_ref(),
                 force_relay: options.force_relay,
+                system_cursor: options.renders_system_cursor,
             };
             let confirm = move |identity: HostIdentity| async move {
                 if let Ok(mut info) = context.info.lock() {
@@ -497,8 +614,14 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                     connect_desktop(*address, next_code, pin, request, confirm, waiting).await
                 }
                 Target::Directory(origin, device) => {
-                    connect_routed(
-                        origin.clone(),
+                    let proxy = tokio::task::spawn_blocking(|| Store::open()?.directory_proxy())
+                        .await
+                        .map_err(|_| SessionError::DirectoryUnavailable)?
+                        .map_err(|_| SessionError::DirectoryUnavailable)?;
+                    let directory = DirectoryClient::with_proxy(origin.clone(), proxy.as_ref())
+                        .map_err(|_| SessionError::DirectoryUnavailable)?;
+                    connect_via_directory(
+                        directory,
                         device.clone(),
                         next_code,
                         pin,
@@ -525,38 +648,37 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                 resume = Some(session.resume.clone());
                 if let Ok(mut info) = context.info.lock() {
                     info.desktop = DesktopState::default();
+                    if let Ok(mut cursor) = context.cursor.lock() {
+                        cursor.update(None);
+                    }
                 }
                 while commands.actions.try_recv().is_ok() {}
-                let outcome = drive(
-                    viewer,
-                    context,
-                    &mut session,
-                    &mut commands,
-                    &mut sequence,
-                    || {
-                        if noted {
-                            return;
-                        }
-                        noted = true;
-                        let success = stored.as_ref().is_ok_and(|store| {
-                            let _ = store.record_session(
-                                "outgoing",
-                                options.target.mode(),
-                                "connected",
-                            );
-                            options
-                                .target
-                                .connected(store, identity, options.remember.then_some(&code))
-                                .is_ok()
-                        });
-                        if !success && let Ok(mut info) = context.info.lock() {
-                            info.storage_failed = true;
-                        }
-                    },
-                )
+                let outcome = drive(viewer, context, &mut session, &mut commands, |now| {
+                    retries.frame(now);
+                    if noted {
+                        return;
+                    }
+                    noted = true;
+                    let saved = stored.as_ref().ok().and_then(|store| {
+                        let _ =
+                            store.record_session("outgoing", options.target.mode(), "connected");
+                        options
+                            .target
+                            .connected(store, identity, options.remember.then_some(&code))
+                            .ok()
+                    });
+                    if let Ok(mut info) = context.info.lock() {
+                        info.saved_credentials = saved;
+                        info.storage_failed = saved.is_none();
+                    }
+                })
                 .await;
                 if let Ok(mut info) = context.info.lock() {
                     info.desktop = DesktopState::default();
+                    if let Ok(mut cursor) = context.cursor.lock() {
+                        cursor.update(None);
+                    }
+                    info.media_interrupted = false;
                 }
                 viewer.clear();
                 match outcome {
@@ -564,9 +686,13 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
                     Outcome::Upgrade => {
                         resume = None;
                         control = true;
-                        reconnects = 0;
+                        retries = ReconnectBudget::default();
                     }
-                    Outcome::Lost => {}
+                    Outcome::Lost(reason) => {
+                        if let Some(feature) = &context.collaboration {
+                            feature.record_recovery(reason);
+                        }
+                    }
                 }
                 UNREACHABLE
             }
@@ -580,19 +706,94 @@ async fn run(viewer: &Viewer, options: ConnectOptions, mut commands: Commands) -
             ) if renewing => status(error),
             Err(error) => return status(error),
         };
-        let Some(backoff) = [650, 1500, 3200, 4600].get(reconnects) else {
+        let Some(delay) = retries.next_delay() else {
             return retry_failure;
         };
-        reconnects += 1;
+        if let Some(feature) = &context.collaboration {
+            feature.record_recovery(RecoveryStage::Reconnecting);
+        }
         viewer.set_status(RECONNECTING);
-        tokio::select! { _ = &mut commands.cancel => return STOPPED, _ = tokio::time::sleep(Duration::from_millis(*backoff)) => {} }
+        tokio::select! { _ = &mut commands.cancel => return STOPPED, _ = tokio::time::sleep(delay) => {} }
     }
 }
 
 enum Outcome {
     Done(u32),
     Upgrade,
-    Lost,
+    Lost(RecoveryStage),
+}
+
+enum InteractiveUpdate {
+    Input(Option<QueuedAction>),
+    Frame(Result<Option<nexdesk_media::PixelFrame>, nexdesk_media::MediaError>),
+}
+
+struct VideoLiveness {
+    picture: Instant,
+    evidence: Instant,
+    last_probe: Option<Instant>,
+    sender: Option<(Instant, u32)>,
+}
+
+impl VideoLiveness {
+    fn new(now: Instant) -> Self {
+        Self {
+            picture: now,
+            evidence: now,
+            last_probe: None,
+            sender: None,
+        }
+    }
+
+    fn probe_due(&self, now: Instant) -> bool {
+        now.duration_since(self.picture) >= Duration::from_millis(750)
+            && self
+                .last_probe
+                .is_none_or(|sent| now.duration_since(sent) >= Duration::from_millis(1500))
+    }
+
+    fn observe_sender(&mut self, sampled: Instant, frames: u32) -> bool {
+        if sampled < self.picture {
+            return false;
+        }
+        let previous = self.sender.replace((sampled, frames));
+        let idle = previous.is_some_and(|(then, count)| {
+            count == frames && sampled.duration_since(then) <= INPUT_SILENCE
+        });
+        if idle {
+            self.evidence = sampled;
+        }
+        idle
+    }
+}
+
+#[derive(Default)]
+struct ReconnectBudget {
+    attempts: usize,
+    frames: Option<(Instant, Instant)>,
+}
+
+impl ReconnectBudget {
+    fn next_delay(&mut self) -> Option<Duration> {
+        self.frames = None;
+        let delay = *[650, 1500, 3200, 4600].get(self.attempts)?;
+        self.attempts += 1;
+        Some(Duration::from_millis(delay))
+    }
+
+    fn frame(&mut self, now: Instant) {
+        if self.attempts == 0 {
+            return;
+        }
+        let (first, previous) = self.frames.get_or_insert((now, now));
+        if now.duration_since(*previous) >= INPUT_SILENCE {
+            *first = now;
+        }
+        *previous = now;
+        if now.duration_since(*first) >= Duration::from_secs(5) {
+            *self = Self::default();
+        }
+    }
 }
 
 async fn drive(
@@ -600,13 +801,14 @@ async fn drive(
     context: &DesktopContext,
     session: &mut ConnectedDesktop,
     commands: &mut Commands,
-    sequence: &mut u64,
-    mut on_frame: impl FnMut(),
+    mut on_frame: impl FnMut(Instant),
 ) -> Outcome {
     let view = &mut session.connection.view;
-    let Some(pipes) = view.take_pipes() else {
+    let Some(mut pipes) = view.take_pipes() else {
         return Outcome::Done(MEDIA_FAILED);
     };
+    let pointer = pipes.pointer.take();
+    let mut input = nexdesk_session::pointer::PointerSender::default();
     let feature = context.collaboration.as_ref();
     let (mut channel, mut attachment) = match feature {
         Some(context) => context.attach(pipes, session.capabilities, session.connection.identity),
@@ -621,8 +823,20 @@ async fn drive(
         .and_then(|context| view.listen_sound(context.volume.clone()));
     let mut timer = tokio::time::interval(Duration::from_millis(750));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut last_frame = tokio::time::Instant::now();
+    let mut video = VideoLiveness::new(Instant::now());
+    let mut sender_probes = tokio::task::JoinSet::new();
+    let mut ice_interrupted = None;
+    let mut stalled = false;
+    let mut stats_tick = tokio::time::interval(Duration::from_secs(2));
+    stats_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut stats_jobs = tokio::task::JoinSet::new();
+    let record = |stage| {
+        if let Some(feature) = feature {
+            feature.record_recovery(stage);
+        }
+    };
     let mut rendered = false;
+    let mut video_visible = *commands.video_visible.borrow_and_update();
     let mut state = DesktopState::default();
     let mut release_pending = false;
     loop {
@@ -635,13 +849,26 @@ async fn drive(
                 return Outcome::Done(STOPPED);
             }
             _ = commands.release.changed() => {
-                while commands.actions.try_recv().is_ok() {}
-                release_pending = !channel.send(&ControlMessage::Action(Action::simple(ActionKind::Release)).pack());
+                release_pending = !input.send(Action::simple(ActionKind::Release), &channel, pointer.as_ref());
+            }
+            _ = commands.video_visible.changed() => {
+                video_visible = *commands.video_visible.borrow_and_update();
+                video = VideoLiveness::new(Instant::now());
+                sender_probes = tokio::task::JoinSet::new();
+                stats_jobs = tokio::task::JoinSet::new();
+                stats_tick.reset_immediately();
+                if let Some(attachment) = &mut attachment {
+                    attachment.reset_rates();
+                }
+                if rendered && channel.is_open() {
+                    let _ = channel.send(&ControlMessage::Action(Action::heartbeat(video_visible)).pack());
+                }
             }
             message = channel.recv() => {
-                let Some(message) = message else {return Outcome::Lost;};
+                let Some(message) = message else {return Outcome::Lost(RecoveryStage::ChannelClosed);};
                 match ControlMessage::unpack(&message) {
                     Some(ControlMessage::State(mut next)) => {
+                        if let Ok(mut cursor) = context.cursor.lock() { cursor.update(next.cursor_kind); }
                         next.can_input &= session.grant == Grant::Control;
                         if let Ok(mut info) = context.info.lock() { info.desktop = next.clone(); }
                         state = next;
@@ -655,16 +882,6 @@ async fn drive(
                     _ => return Outcome::Done(MEDIA_FAILED),
                 }
             }
-            frame = view.next_frame() => match frame {
-                Ok(Some(frame)) => {
-                    last_frame = tokio::time::Instant::now();
-                    *sequence += 1;
-                    if !viewer.publish(*sequence, frame) { return Outcome::Done(MEDIA_FAILED); }
-                    if !rendered { rendered = true; on_frame(); }
-                }
-                Ok(None) => return Outcome::Lost,
-                Err(_) => return Outcome::Done(MEDIA_FAILED),
-            },
             _ = timer.tick() => {
                 if let Some(context) = feature
                     && context.upgrade.swap(false, Relaxed) && session.grant == Grant::View
@@ -673,23 +890,95 @@ async fn drive(
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     return Outcome::Upgrade;
                 }
-                if view.has_ended() || last_frame.elapsed() > Duration::from_secs(10) { return Outcome::Lost; }
+                let link = view.connection_state();
+                if matches!(link, PeerConnectionState::Failed | PeerConnectionState::Closed) {
+                    return Outcome::Lost(RecoveryStage::PeerFailed);
+                }
+                let disconnected = link == PeerConnectionState::Disconnected;
+                if disconnected {
+                    ice_interrupted.get_or_insert_with(Instant::now);
+                } else {
+                    ice_interrupted = None;
+                }
+                let expects_frame = video_visible || !rendered;
+                let now = Instant::now();
+                if video_visible && rendered && !disconnected && sender_probes.is_empty()
+                    && video.probe_due(now) && let Some(feature) = feature && let Some(link) = feature.link() {
+                    video.last_probe = Some(now);
+                    let id = feature.next();
+                    sender_probes.spawn(async move { (now, link.sender_frames(id).await) });
+                }
+                if ice_interrupted.is_some_and(|since| since.elapsed() >= RECOVERY_GRACE)
+                    || (expects_frame && video.evidence.elapsed() >= RECOVERY_GRACE) {
+                    return Outcome::Lost(RecoveryStage::Timeout);
+                }
+                if !stalled && (disconnected || (expects_frame && video.evidence.elapsed() >= INPUT_SILENCE)) {
+                    stalled = true;
+                    if let Ok(mut info) = context.info.lock() { info.media_interrupted = true; }
+                    record(if disconnected { RecoveryStage::IceInterrupted } else { RecoveryStage::MediaStalled });
+                    release_pending = true;
+                }
                 if channel.is_open() {
                     if release_pending {
-                        release_pending = !channel.send(&ControlMessage::Action(Action::simple(ActionKind::Release)).pack());
+                        release_pending = !input.send(Action::simple(ActionKind::Release), &channel, pointer.as_ref());
                     }
-                    if !channel.send(&ControlMessage::Action(Action::simple(ActionKind::Heartbeat)).pack()) { return Outcome::Lost; }
-                }
-                if let Some(attachment) = &mut attachment {
-                    let status = sound.as_ref().map(nexdesk_media::ReceivedSound::status).unwrap_or_default();
-                    attachment.sample(view, status).await;
+                    let heartbeat = Action::heartbeat(video_visible || !rendered);
+                    // Retry on the next tick when SCTP is busy. The peer and frame
+                    // watchdogs still detect actual transport loss.
+                    let _ = channel.send(&ControlMessage::Action(heartbeat).pack());
                 }
             }
-            action = commands.actions.recv() => {
-                if let Some(action) = action && action.generation == state.generation
-                    && (action.kind() == ActionKind::Select || (state.can_input && !release_pending))
-                    && !channel.send(&ControlMessage::Action(action).pack()) {
-                    release_pending = true;
+            Some(Ok((sampled, Some(frames)))) = sender_probes.join_next(), if !sender_probes.is_empty() => {
+                if video.observe_sender(sampled, frames) && stalled && view.connection_state() == PeerConnectionState::Connected {
+                    stalled = false;
+                    if let Ok(mut info) = context.info.lock() { info.media_interrupted = false; }
+                    record(RecoveryStage::SourceIdle);
+                }
+            }
+            _ = stats_tick.tick(), if video_visible && attachment.is_some() && stats_jobs.is_empty() => {
+                let sample = view.stats();
+                stats_jobs.spawn(async move {
+                    tokio::time::timeout(Duration::from_millis(180), sample).await.ok().and_then(Result::ok)
+                });
+            }
+            Some(Ok(sample)) = stats_jobs.join_next(), if !stats_jobs.is_empty() => {
+                if let Some(attachment) = &mut attachment {
+                    let status = sound.as_ref().map(nexdesk_media::ReceivedSound::status).unwrap_or_default();
+                    attachment.update_sample(Instant::now(), sample, status);
+                }
+            }
+            update = async {
+                // Poll input and video fairly after servicing high-priority lifecycle events.
+                tokio::select! {
+                    queued = commands.actions.recv() => InteractiveUpdate::Input(queued),
+                    frame = view.next_frame(), if video_visible || !rendered => InteractiveUpdate::Frame(frame),
+                }
+            } => match update {
+                InteractiveUpdate::Frame(Ok(Some(frame))) => {
+                    let now = Instant::now();
+                    video = VideoLiveness::new(now);
+                    if !viewer.publish(frame) { return Outcome::Done(MEDIA_FAILED); }
+                    if !rendered { rendered = true; record(RecoveryStage::FirstFrame); }
+                    if stalled && view.connection_state() == PeerConnectionState::Connected {
+                        stalled = false;
+                        if let Ok(mut info) = context.info.lock() { info.media_interrupted = false; }
+                        record(RecoveryStage::MediaResumed);
+                    }
+                    on_frame(now);
+                }
+                InteractiveUpdate::Frame(Ok(None)) => return Outcome::Lost(RecoveryStage::TrackEnded),
+                InteractiveUpdate::Frame(Err(_)) => return Outcome::Done(MEDIA_FAILED),
+                InteractiveUpdate::Input(None) => return Outcome::Done(STOPPED),
+                InteractiveUpdate::Input(Some(queued)) => {
+                    let action = queued.after_release(&mut commands.release, || {
+                        release_pending = !input.send(Action::simple(ActionKind::Release), &channel, pointer.as_ref());
+                    });
+                    if video_visible && !stalled && video.evidence.elapsed() < INPUT_SILENCE
+                        && let Some(action) = action && action.generation == state.generation
+                        && (action.kind() == ActionKind::Select || (state.can_input && !release_pending))
+                        && !input.send(action, &channel, pointer.as_ref()) {
+                        release_pending = true;
+                    }
                 }
             }
         }
@@ -707,6 +996,7 @@ fn status(error: SessionError) -> u32 {
         SessionError::DeviceOffline => DEVICE_OFFLINE,
         SessionError::DirectoryUnavailable => DIRECTORY_UNAVAILABLE,
         SessionError::RelayUnavailable => RELAY_UNAVAILABLE,
+        SessionError::ProtocolUpgrade => PROTOCOL_UPGRADE,
         SessionError::Busy => BUSY,
         SessionError::Unsupported => UNSUPPORTED,
         _ => MEDIA_FAILED,
@@ -723,6 +1013,7 @@ enum LocalOperation {
         origin: String,
         device: String,
     },
+    DiscoverLan,
     Recent,
     DirectoryRecent,
     RecentGroup {
@@ -756,6 +1047,26 @@ enum LocalOperation {
     SaveDesktopPreferences {
         settings: DesktopPreferences,
     },
+    WorkspacePreferences,
+    SaveWorkspacePreferences {
+        settings: WorkspacePreferences,
+        #[serde(default)]
+        proxy_password: Option<String>,
+    },
+    SetWorkspaceProxyPassword {
+        proxy: WorkspaceProxy,
+        password: String,
+    },
+    SessionPreset {
+        mode: String,
+        identity: String,
+    },
+    SaveSessionPreset {
+        mode: String,
+        identity: String,
+        preset: SessionPreset,
+    },
+    ClearSessionPresets,
     TrustedDevices,
     RevokeTrustedDevice {
         scope: String,
@@ -774,27 +1085,45 @@ pub unsafe extern "C" fn nexdesk_m2_local(
     output: *mut u8,
     capacity: usize,
 ) -> usize {
-    if request.is_null() || !(1..=12 * 1024).contains(&length) {
-        return 0;
-    }
-    // SAFETY: The caller supplies a stable readable input for just this call.
-    let Ok(operation) = serde_json::from_slice::<LocalOperation>(unsafe {
-        std::slice::from_raw_parts(request, length)
-    }) else {
-        return 0;
-    };
-    let result = match local_operation(operation) {
-        Ok(value) => json!({"ok":value}),
-        Err(_) => json!({"error":"storage_unavailable"}),
-    };
-    // SAFETY: `output` remains caller-owned and cannot alias `request`.
-    unsafe { write_json(&result, output, capacity) }
+    crate::ffi_guard(0, || {
+        if request.is_null() || !(1..=12 * 1024).contains(&length) {
+            return 0;
+        }
+        // SAFETY: The caller supplies a stable readable input for just this call.
+        let Ok(operation) = serde_json::from_slice::<LocalOperation>(unsafe {
+            std::slice::from_raw_parts(request, length)
+        }) else {
+            return 0;
+        };
+        let result = match local_operation(operation) {
+            Ok(value) => json!({"ok":value}),
+            Err(_) => json!({"error":"storage_unavailable"}),
+        };
+        // SAFETY: `output` remains caller-owned and cannot alias `request`.
+        unsafe { write_json(&result, output, capacity) }
+    })
 }
 
 fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
+    if matches!(operation, LocalOperation::DiscoverLan) {
+        use nexdesk_session::discovery::{ScanResult, discover};
+        if Store::open()?.desktop_preferences()?.lan_discovery_disabled {
+            return Ok(json!(ScanResult::Disabled));
+        }
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| StoreError::Invalid)?;
+        return Ok(json!(runtime.block_on(discover())));
+    }
     if let LocalOperation::DirectoryHealth { origin } = operation {
         let origin = origin.parse().map_err(|_| StoreError::Invalid)?;
-        let client = DirectoryClient::new(origin).map_err(|_| StoreError::Invalid)?;
+        let Ok(proxy) = Store::open()?.directory_proxy() else {
+            return Ok(json!("proxy"));
+        };
+        let Ok(client) = DirectoryClient::with_proxy(origin, proxy.as_ref()) else {
+            return Ok(json!("proxy"));
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -804,13 +1133,18 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
     if let LocalOperation::DirectoryPresence { origin, device } = operation {
         let origin = origin.parse().map_err(|_| StoreError::Invalid)?;
         let device = device.parse().map_err(|_| StoreError::Invalid)?;
+        let Ok(proxy) = Store::open()?.directory_proxy() else {
+            return Ok(json!({"online":null}));
+        };
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .map_err(|_| StoreError::Invalid)?;
-        return match runtime
-            .block_on(async { DirectoryClient::new(origin)?.presence(&device).await })
-        {
+        return match runtime.block_on(async {
+            DirectoryClient::with_proxy(origin, proxy.as_ref())?
+                .presence(&device)
+                .await
+        }) {
             Ok(presence) => Ok(json!(presence)),
             Err(_) => Ok(json!({"online":null})),
         };
@@ -822,7 +1156,9 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
             .map_err(|_| StoreError::Invalid)
     };
     match operation {
-        LocalOperation::DirectoryPresence { .. } | LocalOperation::DirectoryHealth { .. } => {
+        LocalOperation::DirectoryPresence { .. }
+        | LocalOperation::DirectoryHealth { .. }
+        | LocalOperation::DiscoverLan => {
             unreachable!("handled before database access")
         }
         LocalOperation::Recent => Ok(json!(store.recent()?)),
@@ -885,6 +1221,37 @@ fn local_operation(operation: LocalOperation) -> Result<Value, StoreError> {
         LocalOperation::SaveDesktopPreferences { settings } => {
             Ok(json!(store.save_desktop_preferences(settings)?))
         }
+        LocalOperation::WorkspacePreferences => Ok(json!(store.workspace_preferences()?)),
+        LocalOperation::SaveWorkspacePreferences {
+            settings,
+            proxy_password,
+        } => {
+            let password = proxy_password.map(Zeroizing::new);
+            Ok(json!(store.save_workspace_with_proxy(
+                settings,
+                password.as_ref().map(|value| value.as_str())
+            )?))
+        }
+        LocalOperation::SetWorkspaceProxyPassword { proxy, password } => {
+            let password = Zeroizing::new(password);
+            store.set_workspace_proxy_password(proxy, &password)?;
+            Ok(Value::Null)
+        }
+        LocalOperation::SessionPreset { mode, identity } => {
+            Ok(json!(store.session_preset(&mode, &identity)?))
+        }
+        LocalOperation::SaveSessionPreset {
+            mode,
+            identity,
+            preset,
+        } => {
+            store.save_session_preset(&mode, &identity, preset)?;
+            Ok(Value::Null)
+        }
+        LocalOperation::ClearSessionPresets => {
+            store.clear_session_presets()?;
+            Ok(Value::Null)
+        }
         LocalOperation::TrustedDevices => Ok(json!(store.trusted_devices()?)),
         LocalOperation::RevokeTrustedDevice { scope, identity } => {
             store.revoke_controller(&scope, &ControllerIdentity::parse(&identity)?)?;
@@ -924,4 +1291,92 @@ pub(crate) unsafe fn write_json(value: &impl Serialize, output: *mut u8, capacit
     // SAFETY: Maximum length was checked against diagnosed caller capacity; the Rust allocation is distinct.
     unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), output, bytes.len()) };
     bytes.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_static_sender_can_prove_liveness_but_a_missing_picture_cannot() {
+        let start = Instant::now();
+        let at = |second| start + Duration::from_secs(second);
+        let mut watch = VideoLiveness::new(start);
+        assert!(!watch.probe_due(start));
+        for second in (2..=22).step_by(2) {
+            assert_eq!(watch.observe_sender(at(second), 35), second != 2);
+        }
+        assert_eq!(watch.evidence, at(22));
+        assert!(!watch.observe_sender(at(24), 42));
+        assert!(!watch.observe_sender(at(28), 42));
+        for second in 30..=40 {
+            assert!(!watch.observe_sender(at(second), 50 + second as u32));
+        }
+        assert!(at(40).duration_since(watch.evidence) >= RECOVERY_GRACE);
+        let mut renewed = VideoLiveness::new(at(45));
+        assert!(!renewed.observe_sender(at(44), 51));
+        assert!(renewed.sender.is_none());
+    }
+
+    #[test]
+    fn stable_video_renews_the_retry_budget_for_independent_outages() {
+        let mut budget = ReconnectBudget::default();
+        let start = Instant::now();
+        for cycle in 0..6 {
+            assert_eq!(budget.next_delay(), Some(Duration::from_millis(650)));
+            for second in 0..=5 {
+                budget.frame(start + Duration::from_secs(cycle * 20 + second));
+            }
+        }
+    }
+
+    #[test]
+    fn isolated_frames_with_long_gaps_cannot_enable_unlimited_retries() {
+        let mut budget = ReconnectBudget::default();
+        let start = Instant::now();
+        for (n, ms) in [650, 1500, 3200, 4600].into_iter().enumerate() {
+            assert_eq!(budget.next_delay(), Some(Duration::from_millis(ms)));
+            let now = start + Duration::from_secs(30 * n as u64);
+            for second in [0, 1, 8, 9] {
+                budget.frame(now + Duration::from_secs(second));
+            }
+        }
+        assert_eq!(budget.next_delay(), None);
+    }
+
+    #[test]
+    fn release_discards_earlier_input_and_preserves_display_selection() {
+        let (sender, mut epoch) = watch::channel(0);
+        let queued = |kind| QueuedAction {
+            release_epoch: *sender.borrow(),
+            action: Action::simple(kind),
+        };
+        let key = queued(ActionKind::Key);
+        sender.send_replace(1);
+        let selection = queued(ActionKind::Select);
+        let mut releases = 0;
+        assert!(key.after_release(&mut epoch, || releases += 1).is_none());
+        assert_eq!(
+            selection
+                .after_release(&mut epoch, || releases += 1)
+                .map(|action| action.kind()),
+            Some(ActionKind::Select)
+        );
+        assert_eq!(releases, 1);
+
+        let selection = queued(ActionKind::Select);
+        sender.send_replace(2);
+        // Rebuilding the input surface can issue a second release after selecting.
+        assert!(
+            selection
+                .after_release(&mut epoch, || releases += 1)
+                .is_some()
+        );
+        assert!(
+            queued(ActionKind::Key)
+                .after_release(&mut epoch, || releases += 1)
+                .is_some()
+        );
+        assert_eq!(releases, 2);
+    }
 }

@@ -1,6 +1,8 @@
 #include "preview_texture.h"
 
 #include <dlfcn.h>
+#include <algorithm>
+#include <unordered_map>
 
 #include "nexdesk_ffi.h"
 
@@ -10,6 +12,9 @@ struct RemoteTexture {
   decltype(&nexdesk_m1_acquire_frame) acquire;
   decltype(&nexdesk_m1_release_frame) release;
   decltype(&nexdesk_m1_frame_sequence) sequence;
+  decltype(&nexdesk_m1_set_frame_callback) set_callback;
+  FlTextureRegistrar* registrar;  // Main thread only; cleared before unregister.
+  gint posted;
   const void* lease;
   uint64_t viewer;
 };
@@ -47,6 +52,20 @@ static void free_texture(GObject* object) {
 
 static void remote_texture_init(RemoteTexture*) {}
 
+static void wake_frame(uint64_t, void* context) {
+  auto* texture = static_cast<RemoteTexture*>(context);
+  if (!g_atomic_int_compare_and_exchange(&texture->posted, 0, 1)) return;
+  // This source owns its texture even if detach beats the UI dispatch.
+  g_idle_add_full(G_PRIORITY_DEFAULT, [](gpointer data) -> gboolean {
+    auto* frame = static_cast<RemoteTexture*>(data);
+    g_atomic_int_set(&frame->posted, 0);
+    if (frame->registrar) {
+      fl_texture_registrar_mark_texture_frame_available(frame->registrar, FL_TEXTURE(frame));
+    }
+    return G_SOURCE_REMOVE;
+  }, g_object_ref(texture), g_object_unref);
+}
+
 static void remote_texture_class_init(RemoteTextureClass* type) {
   FL_PIXEL_BUFFER_TEXTURE_CLASS(type)->copy_pixels = copy_pixels;
   G_OBJECT_CLASS(type)->finalize = free_texture;
@@ -62,7 +81,22 @@ class Bridge {
   void Handle(FlMethodCall* call) {
     const auto* method = fl_method_call_get_name(call);
     auto* args = fl_method_call_get_args(call);
-    if (g_strcmp0(method, "fullscreen") == 0 || g_strcmp0(method, "selectDirectory") == 0) {
+    if (g_strcmp0(method, "acceptFileDrops") == 0) {
+      if (!args || fl_value_get_type(args) != FL_VALUE_TYPE_BOOL) {
+        fl_method_call_respond_error(call, "invalid_arguments", nullptr, nullptr, nullptr);
+        return;
+      }
+      if (fl_value_get_bool(args)) {
+        GtkTargetEntry targets[] = {{const_cast<char*>("text/uri-list"), 0, 0}};
+        gtk_drag_dest_set(GTK_WIDGET(view_), GTK_DEST_DEFAULT_ALL, targets, 1, GDK_ACTION_COPY);
+      } else {
+        gtk_drag_dest_unset(GTK_WIDGET(view_));
+      }
+      fl_method_call_respond_success(call, nullptr, nullptr);
+      return;
+    }
+    const bool folders = g_strcmp0(method, "selectDirectory") == 0;
+    if (g_strcmp0(method, "fullscreen") == 0 || folders || g_strcmp0(method, "selectFiles") == 0) {
       auto* owner = gtk_widget_get_toplevel(GTK_WIDGET(view_));
       if (!GTK_IS_WINDOW(owner)) {
         fl_method_call_respond_error(call, "window_unavailable", nullptr, nullptr, nullptr);
@@ -77,13 +111,25 @@ class Bridge {
         else gtk_window_unfullscreen(GTK_WINDOW(owner));
         fl_method_call_respond_success(call, nullptr, nullptr);
       } else {
-        auto* picker = gtk_file_chooser_native_new("选择目录", GTK_WINDOW(owner),
-            GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER, "打开", "取消");
+        auto* picker = gtk_file_chooser_native_new(folders ? "选择目录" : "选择文件", GTK_WINDOW(owner),
+            folders ? GTK_FILE_CHOOSER_ACTION_SELECT_FOLDER : GTK_FILE_CHOOSER_ACTION_OPEN, "打开", "取消");
+        gtk_file_chooser_set_select_multiple(GTK_FILE_CHOOSER(picker), !folders);
         g_autoptr(FlValue) selected = nullptr;
         if (gtk_native_dialog_run(GTK_NATIVE_DIALOG(picker)) == GTK_RESPONSE_ACCEPT) {
-          g_autofree gchar* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(picker));
-          g_autofree gchar* utf8 = path ? g_filename_to_utf8(path, -1, nullptr, nullptr, nullptr) : nullptr;
-          if (utf8) selected = fl_value_new_string(utf8);
+          if (folders) {
+            g_autofree gchar* path = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(picker));
+            g_autofree gchar* utf8 = path ? g_filename_to_utf8(path, -1, nullptr, nullptr, nullptr) : nullptr;
+            if (utf8) selected = fl_value_new_string(utf8);
+          } else {
+            selected = fl_value_new_list();
+            auto* paths = gtk_file_chooser_get_filenames(GTK_FILE_CHOOSER(picker));
+            for (auto* file = paths; file && fl_value_get_length(selected) < 33; file = file->next) {
+              g_autofree gchar* utf8 = g_filename_to_utf8(static_cast<const gchar*>(file->data),
+                  -1, nullptr, nullptr, nullptr);
+              if (utf8) fl_value_append_take(selected, fl_value_new_string(utf8));
+            }
+            g_slist_free_full(paths, g_free);
+          }
         }
         g_object_unref(picker);
         fl_method_call_respond_success(call, selected, nullptr);
@@ -91,8 +137,8 @@ class Bridge {
       return;
     }
     if (g_strcmp0(method, "detach") == 0) {
-      if (texture_ && args && fl_value_get_type(args) == FL_VALUE_TYPE_INT &&
-          fl_value_get_int(args) == static_cast<int64_t>(texture_->viewer)) Reset();
+      if (args && fl_value_get_type(args) == FL_VALUE_TYPE_INT &&
+          fl_value_get_int(args) > 0) Detach(fl_value_get_int(args));
       fl_method_call_respond_success(call, nullptr, nullptr);
       return;
     }
@@ -117,10 +163,22 @@ class Bridge {
       fl_method_call_respond_error(call, "native_library_unavailable", nullptr, nullptr, nullptr);
       return;
     }
+    const auto id = static_cast<uint64_t>(fl_value_get_int(viewer));
+    if (const auto item = textures_.find(id); item != textures_.end()) {
+      g_autoptr(FlValue) value = fl_value_new_int(fl_texture_get_id(FL_TEXTURE(item->second.texture)));
+      fl_method_call_respond_success(call, value, nullptr);
+      return;
+    }
+    if (textures_.size() >= 16) {
+      fl_method_call_respond_error(call, "texture_limit", nullptr, nullptr, nullptr);
+      return;
+    }
     auto* candidate = reinterpret_cast<RemoteTexture*>(g_object_new(remote_texture_get_type(), nullptr));
     candidate->library = dlopen(path, RTLD_NOW | RTLD_LOCAL);
-    candidate->viewer = static_cast<uint64_t>(fl_value_get_int(viewer));
+    candidate->viewer = id;
     if (candidate->library) {
+      candidate->set_callback = reinterpret_cast<decltype(candidate->set_callback)>(
+          dlsym(candidate->library, "nexdesk_m1_set_frame_callback"));
       candidate->acquire = reinterpret_cast<decltype(candidate->acquire)>(dlsym(candidate->library, "nexdesk_m1_acquire_frame"));
       candidate->release = reinterpret_cast<decltype(candidate->release)>(dlsym(candidate->library, "nexdesk_m1_release_frame"));
       candidate->sequence = reinterpret_cast<decltype(candidate->sequence)>(dlsym(candidate->library, "nexdesk_m1_frame_sequence"));
@@ -131,41 +189,81 @@ class Bridge {
       fl_method_call_respond_error(call, "texture_registration_failed", nullptr, nullptr, nullptr);
       return;
     }
-    Reset();
-    texture_ = candidate;
-    timer_ = g_timeout_add(16, [](gpointer context) -> gboolean {
-      static_cast<Bridge*>(context)->Advance();
-      return G_SOURCE_CONTINUE;
-    }, this);
-    g_autoptr(FlValue) id = fl_value_new_int(fl_texture_get_id(FL_TEXTURE(candidate)));
-    fl_method_call_respond_success(call, id, nullptr);
+    textures_.emplace(id, Entry{candidate, 0});
+    if (candidate->set_callback) {
+      candidate->registrar = registrar_;
+      candidate->set_callback(id, wake_frame, candidate);
+      if (candidate->sequence(id) != 0) wake_frame(id, candidate);
+    } else if (!timer_) {
+      timer_ = g_timeout_add(16, [](gpointer context) -> gboolean {
+        static_cast<Bridge*>(context)->Advance();
+        return G_SOURCE_CONTINUE;
+      }, this);
+    }
+    g_autoptr(FlValue) result = fl_value_new_int(fl_texture_get_id(FL_TEXTURE(candidate)));
+    fl_method_call_respond_success(call, result, nullptr);
   }
 
  private:
-  void Reset() {
-    if (timer_) { g_source_remove(timer_); timer_ = 0; }
-    if (texture_) {
-      fl_texture_registrar_unregister_texture(registrar_, FL_TEXTURE(texture_));
-      g_object_unref(texture_);
-      texture_ = nullptr;
+  struct Entry {
+    RemoteTexture* texture;
+    uint64_t sequence;
+  };
+
+  void Detach(uint64_t id) {
+    const auto item = textures_.find(id);
+    if (item == textures_.end()) return;
+    auto* texture = item->second.texture;
+    if (texture->set_callback) texture->set_callback(id, nullptr, nullptr);
+    texture->registrar = nullptr;
+    textures_.erase(item);
+    if (timer_ && std::none_of(textures_.begin(), textures_.end(),
+        [](const auto& entry) { return !entry.second.texture->set_callback; })) {
+      g_source_remove(timer_);
+      timer_ = 0;
     }
-    sequence_ = 0;
+    fl_texture_registrar_unregister_texture(registrar_, FL_TEXTURE(texture));
+    g_object_unref(texture);
+  }
+
+  void Reset() {
+    while (!textures_.empty()) Detach(textures_.begin()->first);
   }
 
   void Advance() {
-    const auto current = texture_->sequence(texture_->viewer);
-    if (current != 0 && current != sequence_) {
-      sequence_ = current;
-      fl_texture_registrar_mark_texture_frame_available(registrar_, FL_TEXTURE(texture_));
+    for (auto& item : textures_) {
+      auto& entry = item.second;
+      if (entry.texture->set_callback) continue;
+      const auto current = entry.texture->sequence(item.first);
+      if (current != 0 && current != entry.sequence) {
+        entry.sequence = current;
+        fl_texture_registrar_mark_texture_frame_available(registrar_, FL_TEXTURE(entry.texture));
+      }
     }
   }
 
   FlTextureRegistrar* registrar_;
   FlView* view_;
-  RemoteTexture* texture_ = nullptr;
+  std::unordered_map<uint64_t, Entry> textures_;
   guint timer_ = 0;
-  uint64_t sequence_ = 0;
 };
+
+void on_files_dropped(GtkWidget*, GdkDragContext*, gint, gint,
+                      GtkSelectionData* selection, guint, guint, FlMethodChannel* channel) {
+  g_auto(GStrv) uris = gtk_selection_data_get_uris(selection);
+  if (!uris) return;
+  g_autoptr(FlValue) files = fl_value_new_list();
+  for (gsize index = 0; uris[index] && fl_value_get_length(files) < 33; ++index) {
+    g_autofree gchar* host = nullptr;
+    g_autofree gchar* path = g_filename_from_uri(uris[index], &host, nullptr);
+    if (!path || (host && g_strcmp0(host, "localhost") != 0)) continue;
+    g_autofree gchar* utf8 = g_filename_to_utf8(path, -1, nullptr, nullptr, nullptr);
+    if (utf8) fl_value_append_take(files, fl_value_new_string(utf8));
+  }
+  if (fl_value_get_length(files) != 0) {
+    fl_method_channel_invoke_method(channel, "filesDropped", files, nullptr, nullptr, nullptr);
+  }
+}
 }  // namespace
 
 void nexdesk_register_texture_bridge(FlView* view) {
@@ -176,5 +274,7 @@ void nexdesk_register_texture_bridge(FlView* view) {
   fl_method_channel_set_method_call_handler(channel, [](FlMethodChannel*, FlMethodCall* call, gpointer data) {
     static_cast<Bridge*>(data)->Handle(call);
   }, bridge, [](gpointer data) { delete static_cast<Bridge*>(data); });
+  g_signal_connect_object(view, "drag-data-received", G_CALLBACK(on_files_dropped), channel,
+      static_cast<GConnectFlags>(0));
   g_object_set_data_full(G_OBJECT(view), "nexdesk-texture-channel", channel, g_object_unref);
 }

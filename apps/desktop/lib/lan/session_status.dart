@@ -1,3 +1,5 @@
+const mediaRecoveryNotice = '画面暂未更新，正在等待原连接恢复…';
+
 String? sessionError(int status, {required bool byId}) => switch (status) {
   1 || 2 || 9 || 11 || 12 => null,
   3 => '会话已结束。',
@@ -14,6 +16,8 @@ String? sessionError(int status, {required bool byId}) => switch (status) {
   18 => 'ID 服务或信令连接未响应。请检查两端网络和自托管 HTTPS 地址，再重试。',
   19 => '当前 ID 会话需要 TURN 中继，但未找到可用的中继。请检查 ID 服务的 TURN 配置，或在设置中关闭仅通过 TURN 中继。',
   20 => '无法读取或创建本机设备授权。请在已登录的桌面会话中重试，并检查系统凭据库。',
+  21 => '本机凭据库暂时不可用。请解锁凭据库或手动输入连接密码。',
+  22 => '当前 ID 服务要求两端支持认证后的中继。请更新主控端和被控端的 NexDesk。',
   _ => '视频或控制通道未能建立。',
 };
 

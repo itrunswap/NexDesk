@@ -5,6 +5,7 @@ import 'dart:io';
 import 'package:flutter/foundation.dart';
 
 import '../connection/desktop_settings.dart';
+import '../connection/password_policy.dart';
 import '../connection/directory_origin.dart';
 import 'native_desktop.dart';
 
@@ -37,6 +38,9 @@ final class HostSource {
 final class HostController extends ChangeNotifier {
   HostController(this.native, {required this.defaultDirectory});
 
+  static const _receiverCrashLimit = 2;
+  static const _receiverStableAfter = Duration(minutes: 2);
+
   final NativeDesktop native;
   final String defaultDirectory;
   List<String> interfaces = const ['127.0.0.1'];
@@ -46,6 +50,9 @@ final class HostController extends ChangeNotifier {
   HostRequest? request;
   String? peer, grant, issue, lanIssue, shareIssue, code, identity, endpoint;
   String? directoryDevice, directoryStatus, directoryCode, directoryIdentity;
+  String? lanDiscoveryLabel;
+  final _passwordModes = <bool, ConnectionPasswordMode>{};
+  final _securityConfigured = <bool>{};
   int activeCapabilities = 0;
   bool unattendedSession = false;
   bool loading = true;
@@ -54,6 +61,8 @@ final class HostController extends ChangeNotifier {
   bool _disposed = false;
   bool _rechecking = false;
   int _nextRequest = 0;
+  int _receiverCrashes = 0;
+  String? _receiverExitStatus;
   int? _activeRequest, _directoryGeneration;
   bool? _activeDirectory, _approvingDirectory;
   Timer? _approvalTimer, _networkTimer;
@@ -64,7 +73,13 @@ final class HostController extends ChangeNotifier {
       ? settings.activeDirectory(defaultDirectory)
       : null;
   bool get hasDeferredSettings => _deferred != null;
+  String? get receiverExitStatus => _receiverExitStatus;
   DesktopSettings get settingsDraft => _deferred ?? settings;
+  bool get canConfigurePassword => _current != null && !applying && !_disposed;
+  ConnectionPasswordMode passwordMode(bool directory) =>
+      _passwordModes[directory] ?? ConnectionPasswordMode.temporary;
+  bool hasSecurityPassword(bool directory) =>
+      _securityConfigured.contains(directory);
 
   static String get _executable {
     const configured = String.fromEnvironment('NEXDESK_AGENT_PATH');
@@ -117,7 +132,9 @@ final class HostController extends ChangeNotifier {
         _disposed ||
         _rechecking ||
         !_settingsLoaded ||
-        (!settings.lanAllowed && directoryOrigin == null)) {
+        (_current == null && _receiverCrashes >= _receiverCrashLimit) ||
+        (!settings.lanAllowed &&
+            (directoryOrigin == null || settings.idReceiveDisabled))) {
       return;
     }
     _rechecking = true;
@@ -244,6 +261,7 @@ final class HostController extends ChangeNotifier {
         'ready' => null,
         'timeout' => '目录响应超时。请检查域名、端口和网络。',
         'tls' => 'HTTPS 握手失败。请核对域名和证书信任。',
+        'proxy' => '无法读取代理配置或系统凭据。',
         'incompatible' => '目录服务和当前客户端的协议版本不兼容。',
         'invalid_response' => '该地址没有返回 NexDesk 目录健康状态。',
         _ => '无法访问目录服务。请检查域名、端口和网络。',
@@ -267,6 +285,7 @@ final class HostController extends ChangeNotifier {
     }
     if (mode) {
       return config.activeDirectory(defaultDirectory) != directoryOrigin ||
+          config.idReceiveDisabled != settings.idReceiveDisabled ||
           config.allowShell != settings.allowShell;
     }
     return _addressFor(config) != _addressFor(settings) ||
@@ -321,6 +340,7 @@ final class HostController extends ChangeNotifier {
     }
     final _HostProcess receiver;
     try {
+      if (save && _current == null) _receiverCrashes = 0;
       receiver = await _launch();
     } on StateError catch (error) {
       if (!save || _current != null) rethrow;
@@ -390,14 +410,28 @@ final class HostController extends ChangeNotifier {
       _current = receiver;
       code = ready['code'] as String?;
       identity = ready['identity'] as String?;
+      lanDiscoveryLabel = ready['lan_discovery_label'] as String?;
       directoryCode = ready['directory_code'] as String?;
       directoryIdentity = ready['directory_identity'] as String?;
+      _updatePasswordPolicy(
+        false,
+        ready['password_mode'],
+        ready['security_configured'],
+      );
+      _updatePasswordPolicy(
+        true,
+        ready['directory_password_mode'],
+        ready['directory_security_configured'],
+      );
       return receiver;
     } on TimeoutException {
       unawaited(receiver.stop());
       throw StateError('本机接收程序启动超时。');
     } on StateError {
       unawaited(receiver.stop());
+      if (!_disposed && receiver.windowsFault != null) {
+        throw StateError(_receiverFailure(receiver));
+      }
       rethrow;
     }
   }
@@ -435,6 +469,11 @@ final class HostController extends ChangeNotifier {
   }
 
   void revoke() => _current?.send({'command': 'revoke'});
+
+  void reloadDirectoryProxy() =>
+      _current?.send({'command': 'reload_directory_proxy'});
+
+  bool get incomingById => _activeDirectory == true;
 
   Future<List<Map<String, Object?>>> trustedDevices() async {
     final devices =
@@ -492,6 +531,42 @@ final class HostController extends ChangeNotifier {
       return error.message.toString();
     } on TimeoutException {
       return '更新密码超时，请核对当前显示的密码。';
+    }
+  }
+
+  Future<String?> configurePassword(
+    bool directory,
+    ConnectionPasswordMode mode, {
+    String? password,
+  }) async {
+    final receiver = _current;
+    if (_disposed || receiver == null) return '本机接收程序不可用。';
+    final id = ++_nextRequest;
+    try {
+      final result = await receiver.exchange(id, {
+        'command': 'password_policy',
+        'request': id,
+        'directory': directory,
+        'mode': mode.key,
+        'password': ?password,
+      });
+      if (result['ok'] == true) return null;
+      return result['error'] == 'invalid_security_password'
+          ? '请输入 6 至 24 位不含空格的英文字母、数字或符号。'
+          : '系统凭据库无法更新密码模式。';
+    } on StateError catch (error) {
+      return error.message.toString();
+    } on TimeoutException {
+      return '保存密码模式超时。';
+    }
+  }
+
+  void _updatePasswordPolicy(bool directory, Object? mode, Object? configured) {
+    _passwordModes[directory] = ConnectionPasswordMode.fromKey(mode);
+    if (configured == true) {
+      _securityConfigured.add(directory);
+    } else {
+      _securityConfigured.remove(directory);
     }
   }
 
@@ -587,6 +662,12 @@ final class HostController extends ChangeNotifier {
         }
       case 'directory':
         _setPresence(event);
+      case 'password_policy':
+        _updatePasswordPolicy(
+          event['directory'] == true,
+          event['mode'],
+          event['configured'],
+        );
       case 'lan_issue':
         if (endpoint == event['endpoint']) {
           endpoint = null;
@@ -605,6 +686,8 @@ final class HostController extends ChangeNotifier {
     _current = null;
     request = null;
     code = identity = endpoint = null;
+    lanIssue = shareIssue = null;
+    lanDiscoveryLabel = null;
     directoryCode = directoryIdentity = directoryDevice = directoryStatus =
         null;
     _directoryGeneration = null;
@@ -613,9 +696,26 @@ final class HostController extends ChangeNotifier {
     peer = grant = null;
     _activeRequest = null;
     _activeDirectory = null;
-    issue = '本机接收程序已退出。保存设置可重新应用配置。';
+    issue = _receiverFailure(process);
     _approvalFinished();
     _notify();
+  }
+
+  String _receiverFailure(_HostProcess process) {
+    final fault = process.windowsFault;
+    if (fault == null) {
+      return process.failure ?? '本机接收程序已退出。保存设置可重新应用配置。';
+    }
+    final status = '0x${fault.toRadixString(16).padLeft(8, '0').toUpperCase()}';
+    _receiverExitStatus = status;
+    if (process.uptime.elapsed >= _receiverStableAfter) _receiverCrashes = 0;
+    _receiverCrashes++;
+    final recovery = _receiverCrashes >= _receiverCrashLimit
+        ? '自动重试已暂停，保存连接设置可再次启动。'
+        : '稍后将自动重试。';
+    final failure = '本机接收程序异常退出（Windows $status）。$recovery';
+    process.failure = failure;
+    return failure;
   }
 
   void _notify() {
@@ -652,13 +752,61 @@ final class _HostProcess {
     void Function(_HostProcess, Map<String, Object?>) onEvent,
     void Function(_HostProcess) onExit,
   ) {
-    unawaited(process.stderr.drain<void>().catchError((Object _) {}));
+    // Retain only diagnostic metadata. Agent stderr can contain local paths.
+    var reportedError = false;
+    final stderrDone = process.stderr
+        .forEach((bytes) {
+          if (bytes.isNotEmpty) reportedError = true;
+        })
+        .catchError((Object _) {});
+    Future<void> completeExit({bool streamFailed = false}) async {
+      if (closed) return;
+      closed = true;
+      uptime.stop();
+      if (streamFailed) {
+        failure ??= '读取本机接收程序的状态失败。';
+        process.kill();
+      }
+      final code = await process.exitCode
+          .then<int?>((value) => value, onError: (Object _) => null)
+          .timeout(const Duration(milliseconds: 300), onTimeout: () => null);
+      if (Platform.isWindows && !_stopping && !streamFailed && code != null) {
+        final status = code.toUnsigned(32);
+        if ((status >= 0xc0000000 &&
+                status <= 0xc000ffff &&
+                status != 0xc000013a) ||
+            status == 0xe06d7363) {
+          windowsFault = status;
+        }
+      }
+      await stderrDone.timeout(
+        const Duration(milliseconds: 300),
+        onTimeout: () {},
+      );
+      if (failure == null && !_stopping) {
+        if (code != null && code != 0) {
+          failure = reportedError
+              ? '本机接收程序报告错误并退出（退出码 $code）。'
+              : '本机接收程序异常退出（退出码 $code）。';
+        } else if (reportedError) {
+          failure = '本机接收程序报告错误后关闭。';
+        }
+      }
+      onExit(this);
+      final error = StateError(failure ?? '本机接收程序已退出。');
+      if (!ready.isCompleted) ready.completeError(error);
+      for (final request in _settings.values) {
+        request.completeError(error);
+      }
+      _settings.clear();
+    }
+
     process.stdout
         .transform(utf8.decoder)
         .transform(const LineSplitter())
         .listen(
           (line) {
-            if (!line.startsWith('{')) return;
+            if (closed || !line.startsWith('{')) return;
             try {
               final event = (jsonDecode(line) as Map).cast<String, Object?>();
               switch (event['event']) {
@@ -671,31 +819,34 @@ final class _HostProcess {
                 case 'settings_result':
                   final result = _settings.remove(event['request']);
                   result?.complete(event);
+                case 'receiver_error':
+                  failure = switch (event['code']) {
+                    'credential_store' => '本机接收程序无法访问系统凭据库。请解锁后重试。',
+                    'credential_lock' => '本机凭据正在被其他 NexDesk 进程使用。请稍后重试。',
+                    'credential_data' => '本机设备凭据无法读取。请检查系统凭据库。',
+                    'storage' => '本机数据目录或数据库无法访问。请检查磁盘空间和权限。',
+                    _ => '本机接收程序初始化失败。请检查 NexDesk 安装。',
+                  };
               }
               onEvent(this, event);
             } on FormatException {
               // The last line can be interrupted when closing the application.
             }
           },
-          onDone: () {
-            closed = true;
-            final error = StateError('本机接收程序不可用，请检查系统凭据和 NexDesk 安装。');
-            if (!ready.isCompleted) ready.completeError(error);
-            for (final request in _settings.values) {
-              request.completeError(error);
-            }
-            _settings.clear();
-            onExit(this);
-          },
-          onError: (Object _) {},
+          onDone: () => unawaited(completeExit()),
+          onError: (Object _) => unawaited(completeExit(streamFailed: true)),
+          cancelOnError: true,
         );
     unawaited(process.stdin.done.then<void>((_) {}).catchError((Object _) {}));
   }
 
   final Process process;
+  final uptime = Stopwatch()..start();
   final ready = Completer<Map<String, Object?>>();
   final _settings = <int, Completer<Map<String, Object?>>>{};
   Map<String, Object?>? presence;
+  String? failure;
+  int? windowsFault;
   bool closed = false;
   bool _stopping = false;
 

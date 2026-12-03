@@ -8,23 +8,26 @@ use std::{
 
 use axum::{
     Extension, Json, Router,
-    extract::{ConnectInfo, DefaultBodyLimit, State},
+    extract::{ConnectInfo, DefaultBodyLimit, OriginalUri, State},
     http::{HeaderMap, StatusCode, header},
     response::{Html, IntoResponse, Response},
     routing::{get, post},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use nexdesk_core::{PAIRING_HEADER, SCOPED_PAIRING_VERSION};
 use nexdesk_directory::ServerOrigin;
-use nexdesk_media::{HostMedia, HostPeer, MediaConfig};
+use nexdesk_media::{CaptureTarget, HostMedia, HostPeer, MediaConfig};
 use nexdesk_session::pairing::{
-    AccessCode, HTTP_BODY_LIMIT, HostPairing, LoginChallenge, LoginConfirmation, LoginRequest,
-    PendingLogin, ProtectedAnswer,
+    AccessCode, AuthenticatedLogin, ConnectionSecret, CredentialKind, HTTP_BODY_LIMIT, HostPairing,
+    LoginChallenge, LoginConfirmation, LoginProof, LoginRequest, PairingScope, PendingLogin,
+    ProtectedAnswer,
 };
 use ring::{
     digest,
     rand::{SecureRandom, SystemRandom},
 };
 use serde::{Deserialize, Serialize};
+use subtle::ConstantTimeEq;
 use tokio::{
     net::TcpListener,
     sync::{OwnedSemaphorePermit, Semaphore, watch},
@@ -52,15 +55,23 @@ pub struct Options {
 }
 
 pub(crate) struct Host {
+    pub(crate) fixed_display: bool,
     pub(crate) media: HostMedia,
-    pairing: Mutex<HostPairing>,
-    directory_pairing: Option<Mutex<HostPairing>>,
+    pairing: Mutex<ReceiverPairing>,
+    directory_pairing: Option<Mutex<ReceiverPairing>>,
     pub(crate) allow_shell: AtomicBool,
     admission: Mutex<Admission>,
     slots: Arc<Semaphore>,
     pub(crate) shutdown: watch::Receiver<bool>,
+    pub(crate) proxy_revision: watch::Sender<()>,
+    pub(crate) advertisement: Option<nexdesk_session::discovery::Advertisement>,
     browser: Option<BrowserGrant>,
     pub(crate) desktop: Option<Arc<DesktopHost>>,
+}
+
+struct ReceiverPairing {
+    temporary: HostPairing,
+    authentication: nexdesk_store::HostAuthentication,
 }
 
 struct BrowserGrant {
@@ -77,9 +88,41 @@ struct Admission {
 
 struct Challenge {
     ip: IpAddr,
-    flow: Option<String>,
+    route: LoginRoute,
     started: Instant,
-    login: PendingLogin,
+    login: LoginProgress,
+}
+
+enum LoginProgress {
+    Pending(Box<PendingLogin>),
+    Authenticated(Box<AuthenticatedLogin>),
+}
+
+#[derive(Eq, PartialEq)]
+pub(crate) enum LoginRoute {
+    Preview,
+    Desktop,
+    Collaboration,
+    Directory(String),
+}
+
+impl LoginRoute {
+    pub(crate) fn desktop(extended: bool) -> Self {
+        if extended {
+            Self::Collaboration
+        } else {
+            Self::Desktop
+        }
+    }
+
+    fn scope(&self) -> PairingScope {
+        match self {
+            Self::Preview => PairingScope::Preview,
+            Self::Desktop => PairingScope::Desktop,
+            Self::Collaboration => PairingScope::Collaboration,
+            Self::Directory(_) => PairingScope::Directory,
+        }
+    }
 }
 
 impl Admission {
@@ -107,15 +150,15 @@ impl Admission {
         &mut self,
         id: &str,
         ip: IpAddr,
-        flow: Option<&str>,
+        route: &LoginRoute,
         now: Instant,
-    ) -> Option<PendingLogin> {
+    ) -> Option<Challenge> {
         let challenge = self.pending.get(id)?;
-        if challenge.ip != ip || challenge.flow.as_deref() != flow {
+        if challenge.ip != ip || &challenge.route != route {
             return None;
         }
         let challenge = self.pending.remove(id)?;
-        (now.saturating_duration_since(challenge.started) < WINDOW).then_some(challenge.login)
+        (now.saturating_duration_since(challenge.started) < WINDOW).then_some(challenge)
     }
 }
 
@@ -130,7 +173,7 @@ pub async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     let persistent = options.desktop && !options.volatile;
     let allow_shell = options.allow_shell && crate::shell::ordinary_user();
     let uses_directory = options.managed || options.directory.is_some();
-    let ((code, pairing), directory_pairing) =
+    let ((code, pairing), directory_pairing, authentication, directory_authentication) =
         tokio::task::spawn_blocking(move || -> Result<_, nexdesk_store::StoreError> {
             fn temporary() -> Result<(AccessCode, HostPairing), nexdesk_store::StoreError> {
                 let code = AccessCode::generate()?;
@@ -151,7 +194,22 @@ pub async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
             } else {
                 None
             };
-            Ok((lan, directory))
+            let (authentication, directory_authentication) = if persistent {
+                let store = nexdesk_store::Store::open()?;
+                (
+                    store.host_authentication(false, &lan.1)?,
+                    directory
+                        .as_ref()
+                        .map(|(_, pairing)| store.host_authentication(true, pairing))
+                        .transpose()?,
+                )
+            } else {
+                (
+                    Default::default(),
+                    directory.as_ref().map(|_| Default::default()),
+                )
+            };
+            Ok((lan, directory, authentication, directory_authentication))
         })
         .await??;
     let (shutdown_sender, shutdown) = watch::channel(false);
@@ -172,6 +230,14 @@ pub async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     } else {
         None
     };
+    let advertisement = if options.managed {
+        nexdesk_session::discovery::Advertisement::new(
+            option_env!("NEXDESK_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
+        )
+        .ok()
+    } else {
+        None
+    };
     // Startup details go only to the foreground operator. Session logs below omit credentials.
     let desktop = if options.desktop {
         let share = if let Some(path) = options.share_root {
@@ -184,10 +250,13 @@ pub async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
         let desktop = DesktopHost::new(options.media.capture, persistent, share);
         desktop.ready(
             address,
-            &pairing,
-            &code,
-            directory_pairing.as_ref(),
+            (&code, &pairing, &authentication),
+            directory_pairing
+                .as_ref()
+                .zip(directory_authentication.as_ref())
+                .map(|((code, pairing), auth)| (code, pairing, auth)),
             allow_shell,
+            advertisement.map(|item| item.label()),
         );
         Some(desktop)
     } else {
@@ -202,13 +271,27 @@ pub async fn run(options: Options) -> Result<(), Box<dyn std::error::Error>> {
     };
     drop(code);
     let host = Arc::new(Host {
+        fixed_display: !options.managed
+            && matches!(options.media.capture, CaptureTarget::Source { .. }),
         media,
-        pairing: Mutex::new(pairing),
-        directory_pairing: directory_pairing.map(|(_, pairing)| Mutex::new(pairing)),
+        pairing: Mutex::new(ReceiverPairing {
+            temporary: pairing,
+            authentication,
+        }),
+        directory_pairing: directory_pairing.zip(directory_authentication).map(
+            |((_, temporary), authentication)| {
+                Mutex::new(ReceiverPairing {
+                    temporary,
+                    authentication,
+                })
+            },
+        ),
         allow_shell: AtomicBool::new(allow_shell),
         admission: Mutex::new(Admission::default()),
         slots: Arc::new(Semaphore::new(MAX_PEERS)),
         shutdown,
+        proxy_revision: watch::channel(()).0,
+        advertisement,
         browser,
         desktop,
     });
@@ -282,13 +365,14 @@ async fn login_start_legacy(
     if host.desktop.is_some() {
         return Err(StatusCode::NOT_FOUND);
     }
-    login_start(&host, source, headers, request)
+    login_start(&host, source, headers, request, LoginRoute::Preview)
 }
 
 async fn login_start_desktop(
     State(host): State<Arc<Host>>,
     ConnectInfo(source): ConnectInfo<SocketAddr>,
     Extension(closed): Extension<watch::Receiver<bool>>,
+    OriginalUri(uri): OriginalUri,
     headers: HeaderMap,
     Json(request): Json<LoginRequest>,
 ) -> Result<Json<LoginChallenge>, StatusCode> {
@@ -298,7 +382,13 @@ async fn login_start_desktop(
     if host.desktop.is_none() {
         return Err(StatusCode::NOT_FOUND);
     }
-    login_start(&host, source, headers, request)
+    login_start(
+        &host,
+        source,
+        headers,
+        request,
+        LoginRoute::desktop(uri.path() == "/m3/pair/start"),
+    )
 }
 
 fn login_start(
@@ -306,28 +396,35 @@ fn login_start(
     source: SocketAddr,
     headers: HeaderMap,
     request: LoginRequest,
+    route: LoginRoute,
 ) -> Result<Json<LoginChallenge>, StatusCode> {
     if headers.contains_key(header::ORIGIN) {
         return Err(StatusCode::FORBIDDEN);
     }
-    host.start_challenge(source.ip().to_canonical(), None, request)
+    let scoped = headers
+        .get(PAIRING_HEADER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<u8>().ok())
+        == Some(SCOPED_PAIRING_VERSION);
+    host.start_challenge(source.ip().to_canonical(), route, request, scoped)
         .map(Json)
 }
 
 impl Host {
     pub(crate) fn clear_challenges(&self, directory: bool) {
         if let Ok(mut admission) = self.admission.lock() {
-            admission
-                .pending
-                .retain(|_, challenge| challenge.flow.is_some() != directory);
+            admission.pending.retain(|_, challenge| {
+                matches!(challenge.route, LoginRoute::Directory(_)) != directory
+            });
         }
     }
 
     pub(crate) fn start_challenge(
         &self,
         ip: IpAddr,
-        flow: Option<String>,
+        route: LoginRoute,
         request: LoginRequest,
+        scoped: bool,
     ) -> Result<LoginChallenge, StatusCode> {
         let now = Instant::now();
         let mut admission = self
@@ -335,25 +432,43 @@ impl Host {
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         admission.start(ip, now)?;
-        let pairing = if flow.is_some() {
+        let pairing = if matches!(route, LoginRoute::Directory(_)) {
             self.directory_pairing
                 .as_ref()
                 .ok_or(StatusCode::NOT_FOUND)?
         } else {
             &self.pairing
         };
-        let (login, reply) = pairing
+        let scope = if scoped {
+            route.scope()
+        } else {
+            PairingScope::Legacy
+        };
+        let pairing = pairing
             .lock()
-            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            .start(request)
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        if !pairing.authentication.mode.allows(request.credential) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        let credential = match request.credential {
+            CredentialKind::Temporary => &pairing.temporary,
+            CredentialKind::Security if scoped => pairing
+                .authentication
+                .security
+                .as_ref()
+                .ok_or(StatusCode::UNAUTHORIZED)?,
+            CredentialKind::Security => return Err(StatusCode::UNAUTHORIZED),
+        };
+        let (login, reply) = credential
+            .start_in(request, scope)
             .map_err(|_| StatusCode::UNAUTHORIZED)?;
         admission.pending.insert(
             reply.id.clone(),
             Challenge {
                 ip,
-                flow,
+                route,
                 started: now,
-                login,
+                login: LoginProgress::Pending(Box::new(login)),
             },
         );
         Ok(reply)
@@ -391,20 +506,77 @@ impl Host {
         if headers.contains_key(header::ORIGIN) {
             return Err(StatusCode::FORBIDDEN);
         }
-        self.take_challenge(source.ip().to_canonical(), None, id)
+        self.take_challenge(source.ip().to_canonical(), &LoginRoute::Preview, id)
     }
 
     pub(crate) fn take_challenge(
         &self,
         ip: IpAddr,
-        flow: Option<&str>,
+        route: &LoginRoute,
         id: &str,
     ) -> Result<PendingLogin, StatusCode> {
-        self.admission
+        let challenge = self
+            .admission
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-            .take(id, ip, flow, Instant::now())
-            .ok_or(StatusCode::UNAUTHORIZED)
+            .take(id, ip, route, Instant::now())
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        match challenge.login {
+            LoginProgress::Pending(login) => Ok(*login),
+            LoginProgress::Authenticated(_) => Err(StatusCode::UNAUTHORIZED),
+        }
+    }
+
+    pub(crate) fn authenticate_directory(
+        &self,
+        ip: IpAddr,
+        route: &LoginRoute,
+        proof: LoginProof,
+    ) -> Result<(), StatusCode> {
+        let mut admission = self
+            .admission
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+        let id = proof.id.clone();
+        let challenge = admission
+            .take(&id, ip, route, Instant::now())
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        let LoginProgress::Pending(login) = challenge.login else {
+            return Err(StatusCode::UNAUTHORIZED);
+        };
+        let login = login
+            .authenticate(proof)
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        if !login.scoped() {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        admission.pending.insert(
+            id,
+            Challenge {
+                login: LoginProgress::Authenticated(Box::new(login)),
+                started: Instant::now(),
+                ..challenge
+            },
+        );
+        Ok(())
+    }
+
+    pub(crate) fn take_authenticated(
+        &self,
+        ip: IpAddr,
+        route: &LoginRoute,
+        id: &str,
+    ) -> Result<AuthenticatedLogin, StatusCode> {
+        let challenge = self
+            .admission
+            .lock()
+            .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
+            .take(id, ip, route, Instant::now())
+            .ok_or(StatusCode::UNAUTHORIZED)?;
+        match challenge.login {
+            LoginProgress::Authenticated(login) => Ok(*login),
+            LoginProgress::Pending(_) => Err(StatusCode::UNAUTHORIZED),
+        }
     }
 
     pub(crate) fn directory_key(
@@ -412,14 +584,14 @@ impl Host {
         origin: &ServerOrigin,
     ) -> Option<(ring::signature::Ed25519KeyPair, String)> {
         let pairing = self.directory_pairing.as_ref()?.lock().ok()?;
-        let setup = pairing.export_setup();
+        let setup = pairing.temporary.export_setup();
         let purpose = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &setup);
         let seed = ring::hmac::sign(
             &purpose,
             format!("nexdesk/directory/identity/v1\n{origin}").as_bytes(),
         );
         let key = ring::signature::Ed25519KeyPair::from_seed_unchecked(seed.as_ref()).ok()?;
-        Some((key, pairing.identity().to_string()))
+        Some((key, pairing.temporary.identity().to_string()))
     }
 
     pub(crate) fn rotate(
@@ -440,7 +612,7 @@ impl Host {
             &self.pairing
         };
         let mut current = pairing.lock().map_err(|_| StoreError::Invalid)?;
-        let pairing = HostPairing::from_setup(&code, &current.export_setup())?;
+        let pairing = HostPairing::from_setup(&code, &current.temporary.export_setup())?;
         if persist {
             if directory {
                 nexdesk_store::save_directory_host(&code, &pairing)?;
@@ -448,11 +620,37 @@ impl Host {
                 nexdesk_store::save_local_host(&code, &pairing)?;
             }
         }
-        admission
-            .pending
-            .retain(|_, challenge| challenge.flow.is_some() != directory);
-        *current = pairing;
+        admission.pending.retain(|_, challenge| {
+            matches!(challenge.route, LoginRoute::Directory(_)) != directory
+        });
+        current.temporary = pairing;
         Ok(code)
+    }
+
+    pub(crate) fn configure_authentication(
+        &self,
+        directory: bool,
+        mode: nexdesk_store::PasswordMode,
+        password: Option<ConnectionSecret>,
+    ) -> Result<(nexdesk_store::PasswordMode, bool), nexdesk_store::StoreError> {
+        use nexdesk_store::StoreError;
+        let mut admission = self.admission.lock().map_err(|_| StoreError::Invalid)?;
+        let pairing = if directory {
+            self.directory_pairing.as_ref().ok_or(StoreError::Invalid)?
+        } else {
+            &self.pairing
+        };
+        let mut current = pairing.lock().map_err(|_| StoreError::Invalid)?;
+        current.authentication = nexdesk_store::Store::open()?.save_host_authentication(
+            directory,
+            &current.temporary,
+            mode,
+            password.as_ref(),
+        )?;
+        admission.pending.retain(|_, challenge| {
+            matches!(challenge.route, LoginRoute::Directory(_)) != directory
+        });
+        Ok((mode, current.authentication.security.is_some()))
     }
 }
 
@@ -502,7 +700,9 @@ impl BrowserGrant {
             .lock()
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
         let expected = grant.as_ref().ok_or(StatusCode::UNAUTHORIZED)?;
-        if self.issued.elapsed() > SESSION_DEADLINE || sha256(&supplied) != *expected {
+        if self.issued.elapsed() > SESSION_DEADLINE
+            || !bool::from(sha256(&supplied).ct_eq(expected))
+        {
             return Err(StatusCode::UNAUTHORIZED);
         }
         *grant = None;
@@ -617,22 +817,33 @@ mod tests {
             challenge.id.clone(),
             Challenge {
                 ip: address,
-                flow: None,
+                route: LoginRoute::Collaboration,
                 started: start,
-                login,
+                login: LoginProgress::Pending(Box::new(login)),
             },
         );
         let another_source = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2));
         assert!(
-            gate.take(&challenge.id, another_source, None, start)
+            gate.take(
+                &challenge.id,
+                another_source,
+                &LoginRoute::Collaboration,
+                start
+            )
+            .is_none()
+        );
+        assert!(
+            gate.take(&challenge.id, address, &LoginRoute::Desktop, start)
                 .is_none()
         );
         assert!(
-            gate.take(&challenge.id, address, Some("different flow"), start)
+            gate.take(&challenge.id, address, &LoginRoute::Collaboration, start)
+                .is_some()
+        );
+        assert!(
+            gate.take(&challenge.id, address, &LoginRoute::Collaboration, start)
                 .is_none()
         );
-        assert!(gate.take(&challenge.id, address, None, start).is_some());
-        assert!(gate.take(&challenge.id, address, None, start).is_none());
 
         let (_, request) = ClientPairing::start(AccessCode::parse(b"Z5Ta9p")?)?;
         let (login, challenge) = host.start(request)?;
@@ -640,14 +851,19 @@ mod tests {
             challenge.id.clone(),
             Challenge {
                 ip: address,
-                flow: None,
+                route: LoginRoute::Collaboration,
                 started: start,
-                login,
+                login: LoginProgress::Pending(Box::new(login)),
             },
         );
         assert!(
-            gate.take(&challenge.id, address, None, start + WINDOW)
-                .is_none()
+            gate.take(
+                &challenge.id,
+                address,
+                &LoginRoute::Collaboration,
+                start + WINDOW
+            )
+            .is_none()
         );
         Ok(())
     }

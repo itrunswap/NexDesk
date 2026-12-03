@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../connection/password_policy.dart';
 import '../connection/session_permissions.dart';
 
 final class ConnectionPassword {
@@ -11,6 +12,7 @@ final class ConnectionPassword {
     required this.stored,
     required this.capabilities,
     this.deviceAuthorization = false,
+    this.security = false,
   });
 
   factory ConnectionPassword.request({
@@ -19,11 +21,13 @@ final class ConnectionPassword {
     String code = '',
     bool remember = false,
     bool stored = false,
+    bool security = false,
   }) => ConnectionPassword(
     code: stored ? '' : code,
     control: permissions.outgoing.control,
     remember: remember || stored,
     stored: stored,
+    security: !stored && (security || !isTemporaryPassword(code)),
     capabilities: offersCollaboration
         ? permissions.outgoing.effectiveCapabilities
         : 0,
@@ -33,6 +37,7 @@ final class ConnectionPassword {
   final String code;
   final bool control, remember, stored;
   final bool deviceAuthorization;
+  final bool security;
   final int capabilities;
 }
 
@@ -41,12 +46,14 @@ Future<ConnectionPassword?> askConnectionPassword(
   required String target,
   required bool saved,
   required bool offersCollaboration,
+  bool allowRemember = true,
   DesktopPermissions permissions = const DesktopPermissions(),
 }) => showDialog<ConnectionPassword>(
   context: context,
   builder: (_) => _PasswordDialog(
     target: target,
-    saved: saved,
+    saved: saved && allowRemember,
+    allowRemember: allowRemember,
     offersCollaboration: offersCollaboration,
     permissions: permissions,
   ),
@@ -57,11 +64,12 @@ class _PasswordDialog extends StatefulWidget {
     required this.target,
     required this.saved,
     required this.offersCollaboration,
+    required this.allowRemember,
     required this.permissions,
   });
 
   final String target;
-  final bool saved, offersCollaboration;
+  final bool saved, offersCollaboration, allowRemember;
   final DesktopPermissions permissions;
 
   @override
@@ -74,7 +82,8 @@ class _PasswordDialogState extends State<_PasswordDialog> {
   late bool _stored = widget.saved;
   late bool _remember = widget.saved;
   bool _obscure = true;
-  bool get _valid => _stored || _code.text.length == 6;
+  bool _security = false;
+  bool get _valid => _stored || isSecurityPassword(_code.text);
 
   void _submit() {
     if (!_valid) return;
@@ -84,8 +93,9 @@ class _PasswordDialogState extends State<_PasswordDialog> {
         permissions: widget.permissions,
         offersCollaboration: widget.offersCollaboration,
         code: _code.text,
-        remember: _remember,
+        remember: widget.allowRemember && _remember,
         stored: _stored,
+        security: _security,
       ),
     );
   }
@@ -134,12 +144,9 @@ class _PasswordDialogState extends State<_PasswordDialog> {
               textInputAction: TextInputAction.go,
               autocorrect: false,
               enableSuggestions: false,
-              inputFormatters: [
-                FilteringTextInputFormatter.allow(RegExp('[a-zA-Z0-9]')),
-                LengthLimitingTextInputFormatter(6),
-              ],
+              inputFormatters: [LengthLimitingTextInputFormatter(24)],
               decoration: InputDecoration(
-                labelText: '六位连接密码',
+                labelText: '临时密码或安全密码',
                 suffixIcon: IconButton(
                   tooltip: _obscure ? '显示输入的密码' : '隐藏输入的密码',
                   onPressed: () {
@@ -156,13 +163,19 @@ class _PasswordDialogState extends State<_PasswordDialog> {
               onChanged: (_) => setState(() {}),
               onSubmitted: (_) => _submit(),
             ),
-            CheckboxListTile(
-              contentPadding: EdgeInsets.zero,
-              controlAffinity: ListTileControlAffinity.leading,
-              title: const Text('记住密码'),
-              value: _remember,
-              onChanged: (value) => setState(() => _remember = value == true),
-            ),
+            if (isTemporaryPassword(_code.text))
+              SecurityPasswordChoice(
+                value: _security,
+                onChanged: (value) => setState(() => _security = value),
+              ),
+            if (widget.allowRemember)
+              CheckboxListTile(
+                contentPadding: EdgeInsets.zero,
+                controlAffinity: ListTileControlAffinity.leading,
+                title: const Text('记住密码'),
+                value: _remember,
+                onChanged: (value) => setState(() => _remember = value == true),
+              ),
             if (widget.saved)
               Align(
                 alignment: Alignment.centerLeft,
@@ -189,5 +202,26 @@ class _PasswordDialogState extends State<_PasswordDialog> {
         child: const Text('确认连接'),
       ),
     ],
+  );
+}
+
+class SecurityPasswordChoice extends StatelessWidget {
+  const SecurityPasswordChoice({
+    super.key,
+    required this.value,
+    required this.onChanged,
+  });
+
+  final bool value;
+  final ValueChanged<bool>? onChanged;
+
+  @override
+  Widget build(BuildContext context) => Align(
+    alignment: Alignment.centerLeft,
+    child: FilterChip(
+      label: const Text('用安全密码验证'),
+      selected: value,
+      onSelected: onChanged,
+    ),
   );
 }

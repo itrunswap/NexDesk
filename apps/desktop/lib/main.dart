@@ -2,15 +2,15 @@ import 'dart:io';
 
 import 'package:flutter/material.dart';
 
-import 'ui/nexdesk_theme.dart';
-
 import 'connection/target_validator.dart';
-import 'home/home_screen.dart';
 import 'lan/native_desktop.dart';
 import 'lan/session_screen.dart';
 import 'lan/session_window.dart';
 import 'mobile/mobile_home.dart';
+import 'mobile/mobile_theme.dart';
 import 'preview/native_preview.dart';
+import 'ui/app_shell.dart';
+import 'ui/nexdesk_theme.dart';
 
 void main(List<String> arguments) {
   WidgetsFlutterBinding.ensureInitialized();
@@ -68,23 +68,29 @@ class NexDeskApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) => _NexDeskMaterial(
+    mobile: mobile,
     child: mobile
         ? const MobileHome()
-        : HomeScreen(validator: validator, desktop: desktop),
+        : AppShell(validator: validator, desktop: desktop),
   );
 }
 
 class _NexDeskMaterial extends StatelessWidget {
-  const _NexDeskMaterial({required this.child});
+  const _NexDeskMaterial({required this.child, this.mobile = false});
 
   final Widget child;
+  final bool mobile;
 
   @override
   Widget build(BuildContext context) => MaterialApp(
     title: 'NexDesk',
     debugShowCheckedModeBanner: false,
-    theme: nexdeskTheme(Brightness.light),
-    darkTheme: nexdeskTheme(Brightness.dark),
+    theme: mobile
+        ? mobileTheme(Brightness.light)
+        : nexdeskTheme(Brightness.light),
+    darkTheme: mobile
+        ? mobileTheme(Brightness.dark)
+        : nexdeskTheme(Brightness.dark),
     home: child,
   );
 }

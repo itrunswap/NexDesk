@@ -1,6 +1,6 @@
 use nexdesk_core::DeviceId;
 use nexdesk_directory::ServerOrigin;
-use nexdesk_session::pairing::{AccessCode, HostIdentity};
+use nexdesk_session::pairing::{AccessCode, ConnectionSecret, HostIdentity};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::Serialize;
 
@@ -54,13 +54,27 @@ impl Store {
         origin: &ServerOrigin,
         device: &DeviceId,
     ) -> Result<Option<(HostIdentity, AccessCode)>, StoreError> {
+        Ok(self
+            .directory_secret(origin, device)?
+            .and_then(|(pin, secret)| match secret {
+                ConnectionSecret::Temporary(code) => Some((pin, code)),
+                ConnectionSecret::Security(_) => None,
+            }))
+    }
+
+    pub fn directory_secret(
+        &self,
+        origin: &ServerOrigin,
+        device: &DeviceId,
+    ) -> Result<Option<(HostIdentity, ConnectionSecret)>, StoreError> {
+        let _lock = self.lock_credentials()?;
         let Some((identity, true)) = self.directory_row(origin, device)? else {
             return Ok(None);
         };
         let pin = identity.parse()?;
         let secret = read_secret(&account(origin, device, pin))?;
         secret
-            .map(|code| Ok((pin, AccessCode::parse(&code)?)))
+            .map(|code| Ok((pin, ConnectionSecret::from_keyring(&code)?)))
             .transpose()
     }
 
@@ -70,8 +84,34 @@ impl Store {
         device: &DeviceId,
         pin: HostIdentity,
         remember: Option<&AccessCode>,
-    ) -> Result<(), StoreError> {
-        let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+    ) -> Result<bool, StoreError> {
+        self.record_directory_connection(origin, device, pin, remember.map(AccessCode::as_bytes))
+    }
+
+    pub fn directory_connected_secret(
+        &self,
+        origin: &ServerOrigin,
+        device: &DeviceId,
+        pin: HostIdentity,
+        remember: Option<&ConnectionSecret>,
+    ) -> Result<bool, StoreError> {
+        let encoded = remember.map(ConnectionSecret::keyring_bytes);
+        self.record_directory_connection(
+            origin,
+            device,
+            pin,
+            encoded.as_ref().map(|bytes| bytes.as_slice()),
+        )
+    }
+
+    fn record_directory_connection(
+        &self,
+        origin: &ServerOrigin,
+        device: &DeviceId,
+        pin: HostIdentity,
+        remember: Option<&[u8]>,
+    ) -> Result<bool, StoreError> {
+        let _lock = self.lock_credentials()?;
         let previous = self.directory_row(origin, device)?;
         if let Some((identity, _)) = &previous
             && identity.parse::<HostIdentity>()? != pin
@@ -81,17 +121,13 @@ impl Store {
         let had_password = previous.is_some_and(|(_, remembered)| remembered);
         let account = account(origin, device, pin);
         let credential = match remember {
-            Some(code) => entry(&account)
-                .and_then(|entry| entry.set_secret(code.as_bytes()).map_err(StoreError::from)),
-            None if had_password => delete_secret(&account),
+            Some(code) => {
+                entry(&account).and_then(|entry| entry.set_secret(code).map_err(StoreError::from))
+            }
             None => Ok(()),
         };
-        let remembered = if credential.is_ok() {
-            remember.is_some()
-        } else {
-            had_password
-        };
-        transaction.execute(
+        let remembered = had_password || remember.is_some() && credential.is_ok();
+        self.db.execute(
             "INSERT INTO id_recent (origin, device, label, identity, remembered, connected_at)
              VALUES (?1, ?2, ?2, ?3, ?4, unixepoch())
              ON CONFLICT(origin, device) DO UPDATE SET remembered=excluded.remembered,
@@ -103,8 +139,7 @@ impl Store {
                 remembered
             ],
         )?;
-        transaction.commit()?;
-        credential
+        credential.map(|()| remembered)
     }
 
     pub fn directory_rename(
@@ -130,10 +165,11 @@ impl Store {
         device: &DeviceId,
         remove: bool,
     ) -> Result<(), StoreError> {
-        let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let _lock = self.lock_credentials()?;
         if let Some((pin, true)) = self.directory_row(origin, device)? {
             delete_secret(&account(origin, device, pin.parse()?))?;
         }
+        let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         transaction.execute(
             if remove {
                 "DELETE FROM id_recent WHERE origin=?1 AND device=?2"

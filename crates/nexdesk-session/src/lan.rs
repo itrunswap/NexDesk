@@ -1,6 +1,6 @@
 use std::{net::SocketAddr, time::Duration};
 
-use nexdesk_core::DeviceId;
+use nexdesk_core::{DeviceId, PAIRING_HEADER, SCOPED_PAIRING_VERSION};
 use nexdesk_directory::{
     DirectoryClient, DirectoryError, IceConfiguration, PairStep, RemoteIdentity, ServerOrigin,
 };
@@ -13,8 +13,9 @@ use crate::{
     control::Grant,
     controller::{ControllerKey, ControllerProof},
     pairing::{
-        AccessCode, ClientPairing, HTTP_BODY_LIMIT, HostIdentity, LoginChallenge,
-        LoginConfirmation, PairingError, ProtectedAnswer, SignalKey,
+        AccessCode, ClientConfirmation, ClientPairing, ConnectionSecret, HTTP_BODY_LIMIT,
+        HostIdentity, LoginChallenge, LoginConfirmation, PairingError, PairingScope,
+        ProtectedAnswer, SignalKey,
     },
 };
 
@@ -40,6 +41,10 @@ pub enum SessionError {
     DirectoryUnavailable,
     #[error("this ID session requires an available TURN relay")]
     RelayUnavailable,
+    #[error(
+        "this ID service requires both devices to support authenticated TURN; update NexDesk on both devices"
+    )]
+    ProtocolUpgrade,
     #[error("the LAN host returned an invalid response")]
     InvalidResponse,
     #[error(transparent)]
@@ -93,11 +98,12 @@ pub struct DesktopRequest<'a> {
     pub capabilities: Option<Capabilities>,
     pub controller: Option<&'a ControllerKey>,
     pub force_relay: bool,
+    pub system_cursor: bool,
 }
 
 pub async fn connect_desktop<F: Future<Output = bool>>(
     address: SocketAddr,
-    code: AccessCode,
+    code: impl Into<ConnectionSecret>,
     trusted_host: Option<HostIdentity>,
     options: DesktopRequest<'_>,
     confirm_identity: impl FnOnce(HostIdentity) -> F,
@@ -105,32 +111,27 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
 ) -> Result<ConnectedDesktop, SessionError> {
     let http = client()?;
     let base = format!("http://{address}");
-    let (client, request) = ClientPairing::start(code)?;
-    let mut capabilities = options.capabilities;
-    let mut path = if capabilities.is_some() { "m3" } else { "m2" };
-    let response = post(&http, &format!("{base}/{path}/pair/start"), &request, None).await;
-    let challenge: LoginChallenge = match response {
-        Err(SessionError::Unsupported) if capabilities.is_some() && options.resume.is_none() => {
-            capabilities = None;
-            path = "m2";
-            post(&http, &format!("{base}/{path}/pair/start"), &request, None).await?
-        }
-        other => other?,
+    let capabilities = options.capabilities;
+    let (path, scope) = if capabilities.is_some() {
+        ("m3", PairingScope::Collaboration)
+    } else {
+        ("m2", PairingScope::Desktop)
     };
+    let (client, request) = ClientPairing::start_in(code, scope)?;
+    // A cleartext HTTP status cannot authenticate the host's supported features.
+    let challenge = post(&http, &format!("{base}/{path}/pair/start"), &request, None).await?;
+    let pairing = confirm_peer(client, challenge, trusted_host).await?;
+    let identity = pairing.identity;
+    if !confirm_identity(identity).await {
+        return Err(SessionError::Unconfirmed);
+    }
     let rtc = if capabilities.is_some() {
         ControllerOffer::collaboration().await?
     } else {
         ControllerOffer::desktop().await?
     };
-    let options = DesktopRequest {
-        capabilities,
-        ..options
-    };
-    let (proof, answer_key, identity) =
-        protect_desktop(&rtc, client, challenge, trusted_host, options, None).await?;
-    if !confirm_identity(identity).await {
-        return Err(SessionError::Unconfirmed);
-    }
+    let rtc = rtc.with_system_cursor(options.system_cursor);
+    let (proof, answer_key) = protect_desktop(rtc.sdp(), pairing, options, None)?;
     waiting_for_consent();
     let response: ProtectedAnswer = post(
         &http,
@@ -145,25 +146,61 @@ pub async fn connect_desktop<F: Future<Output = bool>>(
 pub async fn connect_routed<F: Future<Output = bool>>(
     origin: ServerOrigin,
     device: DeviceId,
-    code: AccessCode,
+    code: impl Into<ConnectionSecret>,
     trusted_host: Option<HostIdentity>,
     options: DesktopRequest<'_>,
     confirm_identity: impl FnOnce(HostIdentity) -> F,
     waiting_for_consent: impl FnOnce(),
 ) -> Result<ConnectedDesktop, SessionError> {
-    let remote = RemoteIdentity::new(&origin, &device);
     let directory = DirectoryClient::new(origin).map_err(directory_error)?;
+    connect_via_directory(
+        directory,
+        device,
+        code,
+        trusted_host,
+        options,
+        confirm_identity,
+        waiting_for_consent,
+    )
+    .await
+}
+
+pub async fn connect_via_directory<F: Future<Output = bool>>(
+    directory: DirectoryClient,
+    device: DeviceId,
+    code: impl Into<ConnectionSecret>,
+    trusted_host: Option<HostIdentity>,
+    options: DesktopRequest<'_>,
+    confirm_identity: impl FnOnce(HostIdentity) -> F,
+    waiting_for_consent: impl FnOnce(),
+) -> Result<ConnectedDesktop, SessionError> {
+    let remote = RemoteIdentity::new(directory.origin(), &device);
     let route = directory.open(&device).await.map_err(directory_error)?;
-    let mut ice = route.ice.clone();
-    ice.relay_only |= options.force_relay;
-    if !ice.valid() {
-        return Err(SessionError::RelayUnavailable);
-    }
-    let (client, request) = ClientPairing::start(code)?;
+    let (client, request) = ClientPairing::start_in(code, PairingScope::Directory)?;
     let challenge: LoginChallenge = directory
         .pair(&route, PairStep::Start, &request)
         .await
         .map_err(directory_error)?;
+    if challenge.proof_version != route.pairing {
+        return Err(SessionError::InvalidResponse);
+    }
+    let pairing = confirm_peer(client, challenge, trusted_host).await?;
+    let identity = pairing.identity;
+    if !confirm_identity(identity).await {
+        return Err(SessionError::Unconfirmed);
+    }
+    let mut ice = if route.pairing.is_some() {
+        directory
+            .pair(&route, PairStep::Authenticate, pairing.proof())
+            .await
+            .map_err(directory_error)?
+    } else {
+        route.ice.clone()
+    };
+    ice.relay_only |= options.force_relay;
+    if !ice.valid() {
+        return Err(SessionError::RelayUnavailable);
+    }
     let shell = options
         .capabilities
         .is_some_and(|bits| bits.includes(Capabilities::SHELL));
@@ -178,23 +215,17 @@ pub async fn connect_routed<F: Future<Output = bool>>(
         capabilities: Some(options.capabilities.unwrap_or_default()),
         ..options
     };
-    let (proof, answer_key, identity) = protect_desktop(
-        &rtc,
-        client,
-        challenge,
-        trusted_host,
-        options,
-        Some(&remote),
-    )
-    .await?;
-    if !confirm_identity(identity).await {
-        return Err(SessionError::Unconfirmed);
-    }
+    let rtc = rtc.with_system_cursor(options.system_cursor);
+    let (proof, answer_key) = protect_desktop(rtc.sdp(), pairing, options, Some(&remote))?;
     waiting_for_consent();
-    let response = directory
-        .pair(&route, PairStep::Finish, &proof)
-        .await
-        .map_err(directory_error)?;
+    let response = if route.pairing.is_some() {
+        directory
+            .pair(&route, PairStep::Finish, &proof.split().1)
+            .await
+    } else {
+        directory.pair(&route, PairStep::Finish, &proof).await
+    }
+    .map_err(directory_error)?;
     finish_desktop(rtc, answer_key, response, identity, options, Some(&remote)).await
 }
 
@@ -216,43 +247,51 @@ pub fn ice_options(ice: IceConfiguration) -> IceOptions {
 fn directory_error(error: DirectoryError) -> SessionError {
     match error {
         DirectoryError::Offline => SessionError::DeviceOffline,
-        DirectoryError::Unreachable => SessionError::DirectoryUnavailable,
+        DirectoryError::Unreachable | DirectoryError::Proxy => SessionError::DirectoryUnavailable,
         DirectoryError::Declined => SessionError::Declined,
+        DirectoryError::Rejected => SessionError::Rejected,
         DirectoryError::Busy => SessionError::Busy,
         DirectoryError::Expired => SessionError::ResumeExpired,
+        DirectoryError::UpgradeRequired => SessionError::ProtocolUpgrade,
         DirectoryError::Origin | DirectoryError::InvalidResponse => SessionError::InvalidResponse,
     }
 }
 
-async fn protect_desktop(
-    rtc: &ControllerOffer,
+async fn confirm_peer(
     client: ClientPairing,
     challenge: LoginChallenge,
     trusted_host: Option<HostIdentity>,
+) -> Result<ClientConfirmation, SessionError> {
+    tokio::task::spawn_blocking(move || client.authenticate(challenge, trusted_host))
+        .await
+        .map_err(|_| SessionError::Rejected)?
+        .map_err(SessionError::from)
+}
+
+fn protect_desktop(
+    sdp: &str,
+    pairing: ClientConfirmation,
     options: DesktopRequest<'_>,
     remote: Option<&RemoteIdentity>,
-) -> Result<(LoginConfirmation, SignalKey, HostIdentity), SessionError> {
+) -> Result<(LoginConfirmation, SignalKey), SessionError> {
     let mut offer = DesktopOffer {
-        sdp: rtc.sdp().to_owned(),
+        sdp: sdp.to_owned(),
         request_input: options.input,
         resume: options.resume.map(str::to_owned),
         capabilities: options.capabilities,
         remote: remote.cloned(),
         controller_proof: None,
     };
-    if let Some(controller) = options.controller {
+    if let Some((controller, binding)) = options.controller.zip(pairing.binding()) {
         offer.controller_proof = Some(
             controller
-                .prove(&challenge.id, &offer)
-                .map_err(|_| SessionError::Rejected)?,
+                .prove(binding, &pairing.proof().id, &offer)
+                .map_err(|_| PairingError::Rejected)?,
         );
     }
-    let offer =
-        Zeroizing::new(serde_json::to_string(&offer).map_err(|_| SessionError::InvalidResponse)?);
-    tokio::task::spawn_blocking(move || client.confirm(challenge, trusted_host, &offer))
-        .await
-        .map_err(|_| SessionError::Rejected)?
-        .map_err(SessionError::from)
+    let payload =
+        Zeroizing::new(serde_json::to_string(&offer).map_err(|_| PairingError::InvalidSignal)?);
+    Ok(pairing.seal(&payload)?)
 }
 
 async fn finish_desktop(
@@ -292,7 +331,7 @@ pub async fn connect(
     trusted_host: Option<HostIdentity>,
 ) -> Result<ConnectedViewer, SessionError> {
     let http = client()?;
-    let (client, request) = ClientPairing::start(code)?;
+    let (client, request) = ClientPairing::start_in(code, PairingScope::Preview)?;
     let base = format!("http://{address}");
     let challenge: LoginChallenge =
         post(&http, &format!("{base}/m1/pair/start"), &request, None).await?;
@@ -324,7 +363,10 @@ async fn post<In: Serialize, Out: DeserializeOwned>(
     body: &In,
     deadline: Option<Duration>,
 ) -> Result<Out, SessionError> {
-    let mut request = http.post(url).json(body);
+    let mut request = http
+        .post(url)
+        .header(PAIRING_HEADER, SCOPED_PAIRING_VERSION.to_string())
+        .json(body);
     if let Some(deadline) = deadline {
         request = request.timeout(deadline);
     }
@@ -359,4 +401,51 @@ async fn post<In: Serialize, Out: DeserializeOwned>(
         bytes.extend_from_slice(&chunk);
     }
     serde_json::from_slice(&bytes).map_err(|_| SessionError::InvalidResponse)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pairing::HostPairing;
+
+    #[test]
+    fn desktop_offers_only_carry_the_controller_proof_after_negotiation()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let code = b"T5kq8V";
+        let host = HostPairing::enroll(&AccessCode::parse(code)?)?;
+        let controller = ControllerKey::from_pkcs8(&ControllerKey::generate()?)?;
+        let options = DesktopRequest {
+            input: true,
+            resume: None,
+            capabilities: Some(Capabilities::default()),
+            controller: Some(&controller),
+            force_relay: false,
+            system_cursor: false,
+        };
+        for scope in [PairingScope::Legacy, PairingScope::Collaboration] {
+            let (client, request) =
+                ClientPairing::start_in(AccessCode::parse(code)?, PairingScope::Collaboration)?;
+            let (pending, challenge) = host.start_in(request, scope)?;
+            let paired = client.authenticate(challenge, Some(host.identity()))?;
+            let (confirmation, _) = protect_desktop("test desktop offer", paired, options, None)?;
+            let (proof, offer) = confirmation.split();
+            let challenge = proof.id.clone();
+            let authenticated = pending.authenticate(proof)?;
+            let (payload, _, binding) = authenticated.open_bound(offer)?;
+            let mut offer: DesktopOffer = serde_json::from_str(&payload)?;
+            if scope == PairingScope::Legacy {
+                assert!(offer.controller_proof.is_none());
+                assert!(
+                    serde_json::to_value(&offer)?
+                        .get("controller_proof")
+                        .is_none()
+                );
+            } else {
+                let proof = offer.controller_proof.take().expect("negotiated proof");
+                let binding = binding.expect("scoped session binding");
+                assert!(proof.verify(&binding, &challenge, &offer)?.is_some());
+            }
+        }
+        Ok(())
+    }
 }

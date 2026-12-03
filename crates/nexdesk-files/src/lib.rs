@@ -39,10 +39,14 @@ pub enum FileError {
     Canceled,
     #[error("the file connection could not be restored")]
     Disconnected,
+    #[error("the peer did not finish the file request in time")]
+    Timeout,
     #[error("a directory or file limit was reached")]
     Limit,
     #[error("the destination disk is full")]
     Full,
+    #[error("the destination filesystem does not support atomic no-overwrite commits")]
+    UnsupportedDestination,
     #[error("the file operation failed")]
     Io,
 }

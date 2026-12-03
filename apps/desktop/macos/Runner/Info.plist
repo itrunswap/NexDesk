@@ -4,6 +4,8 @@
 <dict>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>仅在本机批准 NexDesk 会话共享系统声音后采集桌面输出。</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>NexDesk 使用局域网查找同一网络内的设备，并建立经密码验证的直连会话。</string>
 	<key>CFBundleDevelopmentRegion</key>
 	<string>$(DEVELOPMENT_LANGUAGE)</string>
 	<key>CFBundleExecutable</key>

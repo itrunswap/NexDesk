@@ -101,7 +101,11 @@ export function Surface({
   onToolAction: () => void;
 }) {
   const area = useRef<HTMLDivElement>(null);
+  const viewport = useRef<HTMLDivElement>(null);
   const video = useRef<HTMLVideoElement>(null);
+  const [decoded, setDecoded] = useState({ width: 0, height: 0 });
+  const [ratio, setRatio] = useState(() => window.devicePixelRatio || 1);
+  const [viewportSize, setViewportSize] = useState({ x: 0, y: 0 });
   const pressed = useRef(new Set<number>());
   const held = useRef(new Set<number>());
   const lastMove = useRef(0);
@@ -149,7 +153,12 @@ export function Surface({
   useEffect(() => {
     const player = video.current;
     if (!player) return;
+    const dimensions = () =>
+      setDecoded({ width: player.videoWidth, height: player.videoHeight });
+    player.addEventListener("loadedmetadata", dimensions);
+    player.addEventListener("resize", dimensions);
     player.srcObject = session.stream;
+    dimensions();
     const disconnect = () => {
       held.current.clear();
       pressed.current.clear();
@@ -165,6 +174,8 @@ export function Surface({
     document.addEventListener("visibilitychange", hidden);
     return () => {
       disconnect();
+      player.removeEventListener("loadedmetadata", dimensions);
+      player.removeEventListener("resize", dimensions);
       player.srcObject = null;
       window.removeEventListener("blur", disconnect);
       window.removeEventListener("pagehide", disconnect);
@@ -179,14 +190,45 @@ export function Surface({
   }, [state?.generation, canInput, touch]);
 
   useEffect(() => {
-    const element = area.current;
-    if (!mobile || !element || typeof ResizeObserver === "undefined") return;
+    const resolution = window.matchMedia(`(resolution: ${ratio}dppx)`);
+    const update = () => setRatio(window.devicePixelRatio || 1);
+    resolution.addEventListener("change", update);
+    window.addEventListener("resize", update);
+    update();
+    return () => {
+      resolution.removeEventListener("change", update);
+      window.removeEventListener("resize", update);
+    };
+  }, [ratio]);
+
+  useEffect(() => {
+    const element = viewport.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(() => {
-      touch.resize({ x: element.clientWidth, y: element.clientHeight });
+      setViewportSize({ x: element.clientWidth, y: element.clientHeight });
     });
     observer.observe(element);
     return () => observer.disconnect();
-  }, [mobile, touch]);
+  }, []);
+
+  const fit =
+    decoded.width && decoded.height
+      ? Math.min(
+          viewportSize.x / decoded.width,
+          viewportSize.y / decoded.height,
+        )
+      : 0;
+  const factor = scale === "fit" ? fit : (scale === "double" ? 2 : 1) / ratio;
+  const drawnWidth = decoded.width * factor;
+  const drawnHeight = decoded.height * factor;
+  const centered = (available: number, drawn: number) =>
+    Math.round(((available - drawn) * ratio) / 2) / ratio;
+  useEffect(() => {
+    if (mobile) touch.resize(viewportSize, { x: drawnWidth, y: drawnHeight });
+  }, [mobile, viewportSize, drawnWidth, drawnHeight, touch]);
+  useEffect(() => {
+    touch.resetZoom();
+  }, [scale, touch, state?.generation]);
 
   useEffect(() => {
     const player = video.current;
@@ -214,7 +256,14 @@ export function Surface({
     const element = area.current;
     if (!element || !canInput) return;
     const wheel = (event: WheelEvent) => {
-      if (document.activeElement !== element || event.ctrlKey) return;
+      if (document.activeElement !== element) return;
+      // Trackpad pinch events also set ctrlKey, without a keyboard Control press.
+      if (
+        event.ctrlKey &&
+        !pressed.current.has(0x0007_00e0) &&
+        !pressed.current.has(0x0007_00e4)
+      )
+        return;
       event.preventDefault();
       const factor =
         event.deltaMode === 1 ? 90 : event.deltaMode === 2 ? 480 : 1.8;
@@ -309,22 +358,24 @@ export function Surface({
     }
   }
 
-  const factor = scale === "double" ? 2 : 1;
-  const marker = (() => {
-    if (!mobile || !cursor || mode !== "trackpad" || !canInput) return;
-    const player = video.current;
-    const parent = area.current?.getBoundingClientRect();
-    if (!player || !parent) return;
-    const bounds = videoBounds(player.getBoundingClientRect(), {
-      width: player.videoWidth,
-      height: player.videoHeight,
-    });
-    if (!bounds) return;
-    return {
-      left: bounds.x - parent.left + (bounds.width * cursor.x) / 65535,
-      top: bounds.y - parent.top + (bounds.height * cursor.y) / 65535,
-    };
-  })();
+  const marker =
+    mobile &&
+    cursor &&
+    mode === "trackpad" &&
+    canInput &&
+    drawnWidth > 0 &&
+    drawnHeight > 0
+      ? {
+          left:
+            centered(viewportSize.x, drawnWidth) +
+            view.x +
+            drawnWidth * (0.5 + (cursor.x / 65535 - 0.5) * view.zoom),
+          top:
+            centered(viewportSize.y, drawnHeight) +
+            view.y +
+            drawnHeight * (0.5 + (cursor.y / 65535 - 0.5) * view.zoom),
+        }
+      : undefined;
   return (
     <>
       {controls &&
@@ -397,18 +448,20 @@ export function Surface({
           </>,
           controls,
         )}
-      <div className="viewport">
+      <div className="viewport" ref={viewport}>
         <div
           ref={area}
           className={mobile ? "surface touch-surface" : "surface"}
           tabIndex={0}
           aria-label="远程桌面画面，Shift Escape 释放键鼠焦点"
           style={
-            scale === "fit" || mobile
+            scale === "fit" || mobile || !decoded.width
               ? undefined
               : {
-                  width: (state?.width ?? 640) * factor,
-                  height: (state?.height ?? 360) * factor,
+                  width: drawnWidth,
+                  height: drawnHeight,
+                  marginLeft: Math.max(0, centered(viewportSize.x, drawnWidth)),
+                  marginTop: Math.max(0, centered(viewportSize.y, drawnHeight)),
                 }
           }
           onBlur={release}
@@ -457,11 +510,21 @@ export function Surface({
             playsInline
             muted
             style={
-              mobile
+              mobile && drawnWidth > 0 && drawnHeight > 0
                 ? {
+                    position: "absolute",
+                    left: centered(viewportSize.x, drawnWidth),
+                    top: centered(viewportSize.y, drawnHeight),
+                    width: drawnWidth,
+                    height: drawnHeight,
                     transform: `translate(${view.x}px, ${view.y}px) scale(${view.zoom})`,
+                    imageRendering:
+                      scale === "double" ? "pixelated" : undefined,
                   }
-                : undefined
+                : {
+                    imageRendering:
+                      scale === "double" ? "pixelated" : undefined,
+                  }
             }
           />
           {marker && (

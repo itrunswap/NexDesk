@@ -55,18 +55,29 @@ impl FileService {
             } else {
                 Err(FileError::Denied)
             };
-            if self.revoked.has_changed().unwrap_or(true) || stopped.has_changed().unwrap_or(true) {
+            if self.revoked.has_changed().unwrap_or(true)
+                || self.shutdown.has_changed().unwrap_or(true)
+                || stopped.has_changed().unwrap_or(true)
+            {
                 break;
             }
             let (reply, block): (Result<FileReply, FileError>, Vec<u8>) = match result {
                 Ok((reply, block)) => (Ok(reply), block),
                 Err(error) => (Err(error), Vec::new()),
             };
-            if !encode(id, &reply, block).is_some_and(|packet| pipe.send(&packet)) {
+            let packet = encode(id, &reply, block)
+                .or_else(|| encode(id, &Err::<FileReply, _>(FileError::Limit), Vec::new()));
+            let Some(packet) = packet else { break };
+            let sent = tokio::select! {
+                biased;
+                _ = self.revoked.changed() => false,
+                _ = self.shutdown.changed() => false,
+                _ = stopped.changed() => false,
+                sent = tokio::time::timeout(Duration::from_secs(10), pipe.send_wait(&packet)) => sent.unwrap_or(false),
+            };
+            if !sent {
                 break;
             }
-            // Acknowledge at most one block per interval to keep SCTP pressure bounded.
-            tokio::time::sleep(Duration::from_millis(8)).await;
         }
     }
 

@@ -3,11 +3,13 @@
 #include <shellapi.h>
 #include <winver.h>
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include <flutter/method_result_functions.h>
 #include <flutter/standard_method_codec.h>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -118,6 +120,29 @@ std::wstring SessionTitle(const std::string& text) {
                       output.data(), count);
   return output;
 }
+
+bool FitSessionFrame(HWND window, const flutter::EncodableValue* arguments) {
+  const auto* dims = arguments ? std::get_if<flutter::EncodableList>(arguments) : nullptr;
+  if (!dims || dims->size() != 2) return false;
+  const auto w = SessionId(&(*dims)[0]), h = SessionId(&(*dims)[1]);
+  if (w < 1 || w > 8192 || h < 1 || h > 8192) return false;
+  MONITORINFO monitor = {sizeof(MONITORINFO)};
+  if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+  if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
+  RECT outer{}, client{};
+  if (!GetWindowRect(window, &outer) || !GetClientRect(window, &client)) return false;
+  const auto& work = monitor.rcWork;
+  const LONG border_x = outer.right - outer.left - client.right;
+  const LONG border_y = outer.bottom - outer.top - client.bottom;
+  const double scale = (std::min)({1.0, (work.right-work.left-border_x) / static_cast<double>(w),
+                                   (work.bottom-work.top-border_y) / static_cast<double>(h)});
+  if (scale <= 0) return false;
+  const LONG width = border_x + static_cast<LONG>(w * scale);
+  const LONG height = border_y + static_cast<LONG>(h * scale);
+  const LONG x = std::clamp(outer.left, work.left, work.right-width);
+  const LONG y = std::clamp(outer.top, work.top, work.bottom-height);
+  return SetWindowPos(window, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE) != 0;
+}
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project,
@@ -194,6 +219,20 @@ void FlutterWindow::RegisterSessionChannel() {
       success = OpenSession(call.arguments());
     } else if (!home_ && (method == "focus" || method == "requestClose")) {
       success = FocusSession(SessionId(call.arguments()), method == "requestClose");
+    } else if (home_ && method == "fitFrame") {
+      success = FitSessionFrame(GetHandle(), call.arguments());
+    } else if (home_ && method == "minimize") {
+      ShowWindow(GetHandle(), SW_MINIMIZE);
+      success = true;
+    } else if (home_ && method == "displayPreferences" && call.arguments()) {
+      using Value = flutter::EncodableValue;
+      std::shared_ptr<flutter::MethodResult<Value>> reply(std::move(result));
+      home_->session_channel_->InvokeMethod(method, std::make_unique<Value>(*call.arguments()),
+          std::make_unique<flutter::MethodResultFunctions<Value>>(
+              [reply](const Value* value) { value ? reply->Success(*value) : reply->Success(); },
+              [reply](const std::string&, const std::string&, const Value*) { reply->Success(); },
+              [reply]() { reply->NotImplemented(); }));
+      return;
     } else if (home_ && method == "close") {
       // Let the channel reply before the message loop destroys this engine.
       success = PostMessageW(GetHandle(), kCloseSession, 0, 0) != 0;
@@ -363,8 +402,17 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (!ConfigureTray(true)) ShowWindow(hwnd, SW_RESTORE);
     return 0;
   }
+  if (message == PreviewTexture::WM_APP_FRAME_READY && preview_texture_) {
+    preview_texture_->OnFrameReady(static_cast<uint64_t>(wparam), lparam);
+    return 0;
+  }
   if (message == WM_TIMER && preview_texture_ &&
       preview_texture_->OnTimer(wparam)) {
+    return 0;
+  }
+  if (message == WM_DROPFILES) {
+    if (preview_texture_) preview_texture_->OnFileDrop(wparam);
+    else DragFinish(reinterpret_cast<HDROP>(wparam));
     return 0;
   }
   // Give Flutter, including plugins, an opportunity to handle window messages.

@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use nexdesk_platform::{DisplayMode, Monitor};
 use nexdesk_session::collaboration::{Problem, Reply};
@@ -175,5 +178,54 @@ impl Resolution {
 impl Drop for Resolution {
     fn drop(&mut self) {
         self.restore();
+    }
+}
+
+/// Access display drivers on the blocking pool and serialize mode changes.
+#[derive(Default)]
+pub(crate) struct ResolutionWorker(Arc<Mutex<Resolution>>);
+
+impl ResolutionWorker {
+    pub async fn run<T: Send + 'static>(
+        &self,
+        call: impl FnOnce(&mut Resolution) -> T + Send + 'static,
+    ) -> Result<T, Problem> {
+        let state = self.0.clone();
+        tokio::task::spawn_blocking(move || {
+            let mut resolution = state.lock().map_err(|_| Problem::Unavailable)?;
+            Ok(call(&mut resolution))
+        })
+        .await
+        .map_err(|_| Problem::Unavailable)?
+    }
+
+    pub async fn tick(&self) -> bool {
+        let expired = self.0.try_lock().is_ok_and(|state| {
+            state
+                .change
+                .as_ref()
+                .and_then(|change| change.preview.as_ref())
+                .is_some_and(|preview| preview.deadline <= Instant::now())
+        });
+        expired && self.run(Resolution::tick).await.unwrap_or(false)
+    }
+
+    pub async fn restore(&self) {
+        let _ = self.run(Resolution::restore).await;
+    }
+}
+
+impl Drop for ResolutionWorker {
+    fn drop(&mut self) {
+        if self.0.try_lock().is_ok_and(|state| state.change.is_none()) {
+            return;
+        }
+        let state = self.0.clone();
+        // This worker belongs to a session on the agent runtime.
+        tokio::task::spawn_blocking(move || {
+            if let Ok(mut resolution) = state.lock() {
+                resolution.restore();
+            }
+        });
     }
 }

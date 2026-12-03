@@ -57,6 +57,7 @@ bash tools/release/package-macos.sh
 输出在 `target/release-<版本号>/`，包括 `NexDesk.app` 的 ZIP 和独立 SHA-256 文件。首次作为被控端使用时，在「系统设置 → 隐私与安全性」授予屏幕录制和辅助功能权限。GitHub 预览包使用 ad hoc 签名，Gatekeeper 可能要求到「隐私与安全性」确认打开。用于正式分发时设置 `NEXDESK_MACOS_SIGN_IDENTITY` 和 `NEXDESK_NOTARY_PROFILE` 再执行同一脚本，完成 Developer ID 签名、公证和 stapling。[Apple 的应用打开说明](https://support.apple.com/102445)
 
 GitHub Actions 使用发行标签中的应用源码和本次工作流所在提交的打包脚本。发布前在签名后的包内启动接收程序，验证原生媒体初始化、临时钥匙串中的凭据写入和重启后设备身份恢复。
+发布 GitHub Release 会自动构建并附加两种 macOS 架构的安装包和校验文件。需要提前验证构建时，可手动运行 `Package macOS` 并选择 `archive_only`。
 
 ## Linux
 

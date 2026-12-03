@@ -7,14 +7,18 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+nexdesk-core.workspace = true
 arboard = { version = "=3.7.0", default-features = false }
 serde.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [target.'cfg(target_os = "windows")'.dependencies]
 wasapi = "=0.27.0"
-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi"] }
+windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Diagnostics_Debug", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging", "Win32_UI_HiDpi"] }
 
 [target.'cfg(target_os = "windows")'.dev-dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
@@ -22,7 +26,7 @@ windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 libloading = "0.8.9"
 libpulse-binding = { version = "=2.30.1", default-features = false, features = ["pa_v13"] }
-x11rb = { version = "=0.13.2", features = ["randr"] }
+x11rb = { version = "=0.13.2", features = ["randr", "xfixes"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 block2 = "=0.6.2"
@@ -34,6 +38,9 @@ objc2-screen-capture-kit = { version = "=0.3.2", default-features = false, featu
 
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 serde_json.workspace = true
+
+[build-dependencies]
+cc = "1.11.3"
 
 [lints]
 workspace = true

@@ -128,3 +128,44 @@ impl Registry {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn backup_copies_the_registry_and_preserves_an_existing_destination() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let registry = Registry::open(&tmp.path().join("registry.sqlite3"))?;
+        let Enrollment::Registered(device) =
+            registry.register("test-public-key", "test-pin", true)?
+        else {
+            panic!("test device was not registered");
+        };
+        let destination = tmp.path().join("backup.sqlite3");
+        registry.backup(&destination)?;
+        let snapshot = std::fs::read(&destination)?;
+        let backup =
+            Connection::open_with_flags(&destination, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        let saved: (String, String, bool) = backup.query_row(
+            "SELECT id, fingerprint, revoked FROM device WHERE id=?1",
+            [device.to_string()],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        assert_eq!(saved, (device.to_string(), "test-pin".into(), false));
+        assert_eq!(
+            backup.query_row("PRAGMA integrity_check", [], |row| row.get::<_, String>(0))?,
+            "ok"
+        );
+        drop(backup);
+        let Err(error) = registry.backup(&destination) else {
+            panic!("backup must refuse to overwrite a snapshot");
+        };
+        assert_eq!(
+            error.downcast_ref::<io::Error>().map(io::Error::kind),
+            Some(io::ErrorKind::AlreadyExists)
+        );
+        assert_eq!(std::fs::read(&destination)?, snapshot);
+        Ok(())
+    }
+}

@@ -1,6 +1,6 @@
 use std::{
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nexdesk_media::{ControlPipe, HostPeer};
@@ -9,12 +9,16 @@ use nexdesk_session::collaboration::{
     Capabilities, Problem, Reply, Request, decode, encode, valid_text,
 };
 
-use crate::{desktop_session::RemoteDesktop, resolution::Resolution};
+use crate::{
+    desktop_session::RemoteDesktop,
+    resolution::{Resolution, ResolutionWorker},
+};
 
 pub(crate) struct Collaboration {
     pipe: ControlPipe,
+    pending_reply: Option<(Vec<u8>, Instant)>,
     capabilities: Capabilities,
-    resolution: Resolution,
+    resolution: ResolutionWorker,
     clipboard: Arc<Mutex<Option<Clipboard>>>,
 }
 
@@ -22,27 +26,38 @@ impl Collaboration {
     pub fn new(pipe: ControlPipe, capabilities: Capabilities) -> Self {
         Self {
             pipe,
+            pending_reply: None,
             capabilities,
-            resolution: Resolution::default(),
+            resolution: ResolutionWorker::default(),
             clipboard: Arc::new(Mutex::new(None)),
         }
     }
 
     pub async fn recv(own: &mut Option<Self>) -> Option<(u64, Request)> {
-        let packet = own.as_mut()?.pipe.recv().await?;
+        let collaboration = own.as_mut()?;
+        if collaboration.pending_reply.is_some() {
+            return std::future::pending().await;
+        }
+        let packet = collaboration.pipe.recv().await?;
         let (id, request, data) = decode(&packet)?;
         data.is_empty().then_some((id, request))
     }
 
-    pub fn tick(&mut self, peer: &HostPeer, desktop: &mut RemoteDesktop) {
-        if self.resolution.tick() {
+    pub async fn tick(&mut self, peer: &HostPeer, desktop: &mut RemoteDesktop) {
+        // Retry without blocking input, revocation, or the display rollback timer.
+        if let Some((packet, deadline)) = &self.pending_reply
+            && (Instant::now() >= *deadline || self.pipe.is_closed() || self.pipe.send(packet))
+        {
+            self.pending_reply = None;
+        }
+        if self.resolution.tick().await {
             desktop.begin_mode_change();
             desktop.refresh_capture(peer);
         }
     }
 
-    pub fn restore_display(&mut self) {
-        self.resolution.restore();
+    pub async fn restore_display(&mut self) {
+        self.resolution.restore().await;
     }
 
     pub async fn respond(
@@ -53,7 +68,23 @@ impl Collaboration {
         desktop: &mut RemoteDesktop,
     ) -> bool {
         let response = self.process(request, peer, desktop).await;
-        encode(id, &response, Vec::new()).is_some_and(|packet| self.pipe.send(&packet))
+        let Some(packet) = encode(id, &response, Vec::new()).or_else(|| {
+            encode(
+                id,
+                &Result::<Reply, Problem>::Err(Problem::Invalid),
+                Vec::new(),
+            )
+        }) else {
+            return false;
+        };
+        if self.pipe.send(&packet) {
+            return true;
+        }
+        if self.pipe.is_closed() {
+            return false;
+        }
+        self.pending_reply = Some((packet, Instant::now() + Duration::from_secs(5)));
+        true
     }
 
     async fn process(
@@ -67,7 +98,13 @@ impl Collaboration {
                 if !quality.valid() {
                     return Err(Problem::Invalid);
                 }
-                peer.set_quality(quality)
+                let refresh_rate = if quality.fps == 0 || quality.fps > 60 {
+                    desktop.refresh_rate().await
+                } else {
+                    None
+                };
+                let quality = peer
+                    .set_quality_for_display(quality, refresh_rate)
                     .map_err(|_| Problem::Unavailable)?;
                 Ok(Reply::Quality { quality })
             }
@@ -77,7 +114,7 @@ impl Collaboration {
                     .map_err(|_| Problem::Unavailable)?
                     .map_err(|_| Problem::Unavailable)?;
                 Ok(Reply::Diagnostics {
-                    media,
+                    media: Box::new(media),
                     audio: peer.sound(),
                 })
             }
@@ -89,19 +126,26 @@ impl Collaboration {
                     return Err(Problem::Invalid);
                 }
                 desktop
-                    .text(generation, &text)
+                    .text(generation, text)
+                    .await
                     .map_err(|_| Problem::Unavailable)?;
                 Ok(Reply::Ok)
             }
             Request::Modes { display } => {
                 self.require(Capabilities::DISPLAY)?;
-                Resolution::modes(desktop.monitor(&display).ok_or(Problem::Unavailable)?)
+                let monitor = desktop.monitor(display).await.ok_or(Problem::Unavailable)?;
+                tokio::task::spawn_blocking(move || Resolution::modes(monitor))
+                    .await
+                    .map_err(|_| Problem::Unavailable)?
             }
             Request::Apply { display, mode } => {
                 self.require(Capabilities::DISPLAY)?;
-                let monitor = desktop.monitor(&display).ok_or(Problem::Unavailable)?;
+                let monitor = desktop.monitor(display).await.ok_or(Problem::Unavailable)?;
                 desktop.begin_mode_change();
-                let result = self.resolution.apply(monitor, mode);
+                let result = self
+                    .resolution
+                    .run(move |resolution| resolution.apply(monitor, mode))
+                    .await?;
                 if result.is_ok() {
                     desktop.refresh_capture(peer);
                 }
@@ -109,16 +153,25 @@ impl Collaboration {
             }
             Request::Confirm { token } => {
                 self.require(Capabilities::DISPLAY)?;
-                let mode = self.resolution.pending(token).ok_or(Problem::Expired)?;
-                if !desktop.mode_visible(mode) {
+                let mode = self
+                    .resolution
+                    .run(move |resolution| resolution.pending(token))
+                    .await?
+                    .ok_or(Problem::Expired)?;
+                if !desktop.mode_visible(peer, mode) {
                     return Err(Problem::Busy);
                 }
-                self.resolution.confirm(token)
+                self.resolution
+                    .run(move |resolution| resolution.confirm(token))
+                    .await?
             }
             Request::Rollback { token } => {
                 self.require(Capabilities::DISPLAY)?;
                 desktop.begin_mode_change();
-                let result = self.resolution.rollback(token);
+                let result = self
+                    .resolution
+                    .run(move |resolution| resolution.rollback(token))
+                    .await?;
                 if result.is_ok() {
                     desktop.refresh_capture(peer);
                 }

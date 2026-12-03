@@ -32,6 +32,12 @@ pub fn encode<T: Serialize>(id: u64, message: &T, data: Vec<u8>) -> Option<Vec<u
 }
 
 pub fn decode<T: DeserializeOwned>(packet: &[u8]) -> Option<(u64, T, Vec<u8>)> {
+    let (id, message, data) = unpack(packet)?;
+    Some((id, serde_json::from_slice(&message).ok()?, data))
+}
+
+/// Read the request ID before deserializing the operation-specific reply.
+pub fn unpack(packet: &[u8]) -> Option<(u64, Vec<u8>, Vec<u8>)> {
     if !(1..=CONTROL_PACKET_LIMIT).contains(&packet.len()) {
         return None;
     }
@@ -39,9 +45,5 @@ pub fn decode<T: DeserializeOwned>(packet: &[u8]) -> Option<(u64, T, Vec<u8>)> {
     if packet.version != VERSION || packet.id == 0 {
         return None;
     }
-    Some((
-        packet.id,
-        serde_json::from_slice(&packet.message).ok()?,
-        packet.data,
-    ))
+    Some((packet.id, packet.message, packet.data))
 }

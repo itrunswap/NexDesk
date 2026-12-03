@@ -1,11 +1,13 @@
 name: Package macOS
 
 on:
+  release:
+    types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing release tag (for example, v0.1.4)
-        required: true
+        description: Existing release tag, or leave empty to test the selected branch as Actions artifacts
+        required: false
         type: string
       architecture:
         description: Architectures to package
@@ -32,18 +34,19 @@ permissions:
 jobs:
   package:
     name: macOS ${{ matrix.arch }}
-    runs-on: ${{ matrix.arch == 'arm64' && inputs.arm_runner || 'macos-15-intel' }}
+    if: ${{ github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v') }}
+    runs-on: ${{ matrix.arch == 'arm64' && (inputs.arm_runner || 'macos-26') || 'macos-15-intel' }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
-        arch: ${{ fromJSON(inputs.architecture == 'all' && '["arm64","x64"]' || format('["{0}"]', inputs.architecture)) }}
+        arch: ${{ fromJSON((github.event_name == 'release' || inputs.architecture == 'all') && '["arm64","x64"]' || format('["{0}"]', inputs.architecture)) }}
 
     steps:
       - name: Check out the release tag
         uses: actions/checkout@v5
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.sha }}
           path: source
           persist-credentials: false
 
@@ -61,11 +64,17 @@ jobs:
       - name: Verify release version
         working-directory: source
         env:
-          NEXDESK_TAG: ${{ inputs.tag }}
+          NEXDESK_TAG: ${{ inputs.tag || github.event.release.tag_name || '' }}
+          VERIFY_DOWNLOAD: ${{ inputs.verify_download }}
         run: |
           set -eu
           version=$(awk '$1 == "version:" { split($2, parts, "+"); print parts[1] }' apps/desktop/pubspec.yaml)
-          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $NEXDESK_TAG == "v$version" ]]
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ -n $NEXDESK_TAG ]]; then
+            [[ $NEXDESK_TAG == "v$version" || $NEXDESK_TAG =~ ^v"$version"-preview\.[1-9][0-9]*$ ]]
+          else
+            [[ $VERIFY_DOWNLOAD != true ]]
+          fi
           printf 'NEXDESK_VERSION=%s\n' "$version" >> "$GITHUB_ENV"
 
       - name: Test the published bundle
@@ -85,6 +94,14 @@ jobs:
           codesign --verify --deep --strict "$work/NexDesk.app"
           python3 packaging/tools/release/check-macos-runtime.py "$work/NexDesk.app"
 
+      - name: Check session window geometry and Retina video presentation
+        if: ${{ !inputs.verify_download && hashFiles('source/apps/desktop/macos/Runner/SessionPresentation.swift') != '' }}
+        working-directory: source
+        run: |
+          xcrun swiftc apps/desktop/macos/Runner/SessionPresentation.swift \
+            tools/release/check-macos-presentation.swift -o "$RUNNER_TEMP/check-presentation"
+          "$RUNNER_TEMP/check-presentation"
+
       - name: Set up Rust and Flutter
         if: ${{ !inputs.verify_download }}
         working-directory: source
@@ -95,11 +112,21 @@ jobs:
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/flutter/bin/flutter" --suppress-analytics --no-version-check precache --macos
 
+      - name: Verify SDR color conversion and native frame buffers
+        if: ${{ !inputs.verify_download }}
+        working-directory: source
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          target=$(rustc -vV | awk '$1 == "host:" {print $2}')
+          cargo test --release --locked --target "$target" -p nexdesk-media --lib
+          cargo test --release --locked --target "$target" -p nexdesk-media --lib h264_desktop_sdr_ -- --ignored --nocapture --test-threads=1
+
       - name: Build and verify archive
         if: ${{ !inputs.verify_download }}
         run: NEXDESK_SOURCE_ROOT="$GITHUB_WORKSPACE/source" bash packaging/tools/release/package-macos.sh
 
-      - name: Verify managed receiver in the signed bundle
+      - name: Verify the archived app and start its managed receiver
         if: ${{ !inputs.verify_download }}
         run: |
           set -euo pipefail
@@ -121,8 +148,13 @@ jobs:
           security unlock-keychain -p "$password" "$keychain"
           unset password
           security default-keychain -d user -s "$keychain"
-          python3 packaging/tools/release/check-macos-runtime.py \
-            source/apps/desktop/build/macos/Build/Products/Release/NexDesk.app
+          archive="NexDesk-$NEXDESK_VERSION-Desktop-macOS-${{ matrix.arch }}.zip"
+          archives="$GITHUB_WORKSPACE/source/target/release-$NEXDESK_VERSION"
+          (cd "$archives" && shasum -a 256 -c "$archive.sha256")
+          unpacked=$(mktemp -d "$RUNNER_TEMP/nexdesk-unpacked.XXXXXX")
+          ditto -x -k "$archives/$archive" "$unpacked"
+          codesign --verify --deep --strict "$unpacked/NexDesk.app"
+          python3 packaging/tools/release/check-macos-runtime.py "$unpacked/NexDesk.app"
 
       - name: Save verified archive
         if: ${{ !inputs.verify_download }}
@@ -135,11 +167,23 @@ jobs:
           compression-level: 0
 
       - name: Attach archive to release
-        if: ${{ !inputs.verify_download && !inputs.archive_only }}
+        if: ${{ !inputs.verify_download && !inputs.archive_only && (github.event_name == 'release' || inputs.tag) }}
         env:
           GH_TOKEN: ${{ github.token }}
-          NEXDESK_TAG: ${{ inputs.tag }}
+          NEXDESK_TAG: ${{ inputs.tag || github.event.release.tag_name }}
           NEXDESK_ARCH: ${{ matrix.arch }}
+          NEXDESK_RELEASE_PUBLISHED: ${{ github.event_name == 'release' }}
         run: |
+          set -euo pipefail
           archive="source/target/release-$NEXDESK_VERSION/NexDesk-$NEXDESK_VERSION-Desktop-macOS-$NEXDESK_ARCH.zip"
-          gh release upload "$NEXDESK_TAG" "$archive" "$archive.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          if [[ $NEXDESK_RELEASE_PUBLISHED == true ]]; then
+            assets=$(gh release view "$NEXDESK_TAG" --repo "$GITHUB_REPOSITORY" --json assets --jq '.assets[].name')
+            name=$(basename "$archive")
+            if grep -Fxq -e "$name" -e "$name.sha256" <<< "$assets"; then
+              printf 'Release already contains an asset for %s.\n' "$NEXDESK_ARCH"
+              exit 0
+            fi
+            gh release upload "$NEXDESK_TAG" "$archive" "$archive.sha256" --repo "$GITHUB_REPOSITORY"
+          else
+            gh release upload "$NEXDESK_TAG" "$archive" "$archive.sha256" --repo "$GITHUB_REPOSITORY" --clobber
+          fi

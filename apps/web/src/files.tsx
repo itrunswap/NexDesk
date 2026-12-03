@@ -282,6 +282,8 @@ function announceError(error: unknown) {
   const names: Record<string, string> = {
     denied: "被控端未授权该操作。",
     conflict: "目标已存在同名项目。",
+    unsupported_destination:
+      "目标文件系统不支持当前重名处理方式，请选择其他接收目录。",
     missing: "远端项目已移动或删除。",
     changed: "传输时源文件发生变化。",
     full: "目标磁盘空间不足。",

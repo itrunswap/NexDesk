@@ -2,16 +2,29 @@
 #![forbid(unsafe_code)]
 
 mod directory;
+mod host_authentication;
 mod preferences;
 mod trusted;
+mod workspace;
 pub use directory::RecentDirectory;
+pub use host_authentication::{HostAuthentication, PasswordMode};
 pub use preferences::{ApprovalPolicy, DesktopPermissions, DesktopPreferences};
 pub use trusted::{TrustedDevice, controller_key};
+pub use workspace::{SessionPreset, WorkspacePreferences, WorkspaceProxy};
 
-use std::{fs, net::SocketAddr, path::Path, time::Duration};
+use std::{
+    fs::{self, File, OpenOptions, TryLockError},
+    io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    thread,
+    time::{Duration, Instant},
+};
 
 use nexdesk_platform::DisplayMode;
-use nexdesk_session::pairing::{AccessCode, HostIdentity, HostPairing, PairingError};
+use nexdesk_session::pairing::{
+    AccessCode, ConnectionSecret, HostIdentity, HostPairing, PairingError,
+};
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -24,6 +37,62 @@ const PROFILE_VERSION: u8 = 1;
 #[cfg(test)]
 mod recent_tests {
     use super::*;
+
+    #[test]
+    fn desktop_database_uses_wal_and_allows_reads_during_writes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let path = directory.path().join("desktop.sqlite3");
+        let writer = Store::open_at(&path)?;
+        let reader = Store::open_at(&path)?;
+        let mode: String = reader
+            .db
+            .pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        assert_eq!(mode, "wal");
+        let write = Transaction::new_unchecked(&writer.db, TransactionBehavior::Immediate)?;
+        write.execute(
+            "INSERT INTO lan_recent VALUES ('127.0.0.1:53980','LAN','pin',0,1)",
+            [],
+        )?;
+        assert!(reader.recent()?.is_empty());
+        write.commit()?;
+        assert_eq!(reader.recent()?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn expired_trusted_devices_are_hidden() -> Result<(), StoreError> {
+        let store = Store::open_at(Path::new(":memory:"))?;
+        store.db.execute_batch(
+            "INSERT INTO trusted_controller VALUES
+               ('lan','expired',1,0,unixepoch()),
+               ('lan','active',1,0,unixepoch()+3600);",
+        )?;
+        let devices = store.trusted_devices()?;
+        assert_eq!(devices.len(), 1);
+        assert_eq!(devices[0].identity, "active");
+        Ok(())
+    }
+
+    #[test]
+    fn a_manual_connection_preserves_saved_credentials() -> Result<(), StoreError> {
+        let store = Store::open_at(Path::new(":memory:"))?;
+        let endpoint: SocketAddr = "127.0.0.1:53980".parse().unwrap();
+        let origin: nexdesk_directory::ServerOrigin = "https://office.test".parse().unwrap();
+        let device: nexdesk_core::DeviceId = "123456789".parse().unwrap();
+        let identity = HostPairing::enroll(&AccessCode::parse(b"Z5Ta9p")?)?.identity();
+        assert!(!store.connected(endpoint, identity, None)?);
+        assert!(!store.directory_connected(&origin, &device, identity, None)?);
+        store.db.execute_batch(
+            "UPDATE lan_recent SET remembered=1;
+             UPDATE id_recent SET remembered=1;",
+        )?;
+        assert!(store.connected(endpoint, identity, None)?);
+        assert!(store.directory_connected(&origin, &device, identity, None)?);
+        assert!(store.recent()?[0].remembered);
+        assert!(store.directory_recent()?[0].remembered);
+        Ok(())
+    }
 
     #[test]
     fn recent_groups_follow_the_connection_scope_and_removal() -> Result<(), StoreError> {
@@ -67,6 +136,8 @@ pub enum StoreError {
     Database(#[from] rusqlite::Error),
     #[error("the system credential store is unavailable")]
     Credentials(#[from] keyring::Error),
+    #[error("the local credential lock is unavailable")]
+    CredentialLock(#[source] io::Error),
     #[error("the saved device identity or credential is invalid")]
     Invalid,
     #[error(transparent)]
@@ -100,6 +171,7 @@ pub struct HostPreferences {
 
 pub struct Store {
     db: Connection,
+    credential_lock_path: Option<PathBuf>,
 }
 
 impl Store {
@@ -122,6 +194,12 @@ impl Store {
     fn open_at(path: &Path) -> Result<Self, StoreError> {
         let db = Connection::open(path)?;
         db.busy_timeout(Duration::from_secs(2))?;
+        // Query first so subsequent connections do not negotiate a journal-mode
+        // change while another process is using the database.
+        let mode: String = db.pragma_query_value(None, "journal_mode", |row| row.get(0))?;
+        if mode != "wal" && mode != "memory" {
+            db.pragma_update(None, "journal_mode", "WAL")?;
+        }
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS lan_recent (
                 endpoint TEXT PRIMARY KEY, label TEXT NOT NULL, identity TEXT NOT NULL,
@@ -130,6 +208,10 @@ impl Store {
              CREATE TABLE IF NOT EXISTS lan_listener (
                 id INTEGER PRIMARY KEY CHECK (id=1), address TEXT NOT NULL,
                 port INTEGER NOT NULL, source TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS host_authentication (
+                directory INTEGER PRIMARY KEY CHECK(directory IN (0, 1)),
+                mode TEXT NOT NULL, slot TEXT
              );
              CREATE TABLE IF NOT EXISTS lan_display_modes (
                 identity TEXT NOT NULL, display TEXT NOT NULL, width INTEGER NOT NULL,
@@ -164,6 +246,20 @@ impl Store {
              CREATE TABLE IF NOT EXISTS desktop_transport (
                 id INTEGER PRIMARY KEY CHECK (id=1), force_relay INTEGER NOT NULL
              );
+             CREATE TABLE IF NOT EXISTS desktop_id_receiver (
+                id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS desktop_lan_discovery (
+                id INTEGER PRIMARY KEY CHECK (id=1), enabled INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS workspace_preferences (
+                id INTEGER PRIMARY KEY CHECK (id=1), json TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS device_session_presets (
+                mode TEXT NOT NULL, identity TEXT NOT NULL, json TEXT NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY(mode, identity)
+             );
              CREATE TABLE IF NOT EXISTS desktop_video (
                 id INTEGER PRIMARY KEY CHECK (id=1), resolution INTEGER, max_mbps INTEGER,
                 codec INTEGER, software INTEGER NOT NULL
@@ -184,7 +280,39 @@ impl Store {
                 mode TEXT NOT NULL, outcome TEXT NOT NULL
              );",
         )?;
-        Ok(Self { db })
+        let credential_lock_path =
+            (path != Path::new(":memory:")).then(|| path.with_file_name("credentials.lock"));
+        Ok(Self {
+            db,
+            credential_lock_path,
+        })
+    }
+
+    /// Serialize credential updates across the agent and clients without a SQLite write lock.
+    fn lock_credentials(&self) -> Result<Option<File>, StoreError> {
+        let Some(path) = &self.credential_lock_path else {
+            return Ok(None);
+        };
+        let lock = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+            .map_err(StoreError::CredentialLock)?;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match lock.try_lock() {
+                Ok(()) => return Ok(Some(lock)),
+                Err(TryLockError::WouldBlock) if Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(20));
+                }
+                Err(TryLockError::WouldBlock) => {
+                    return Err(StoreError::CredentialLock(io::ErrorKind::TimedOut.into()));
+                }
+                Err(TryLockError::Error(error)) => return Err(StoreError::CredentialLock(error)),
+            }
+        }
     }
 
     pub fn recent(&self) -> Result<Vec<RecentDevice>, StoreError> {
@@ -238,15 +366,26 @@ impl Store {
         &self,
         addr: SocketAddr,
     ) -> Result<Option<(HostIdentity, AccessCode)>, StoreError> {
+        Ok(self
+            .remembered_secret(addr)?
+            .and_then(|(pin, secret)| match secret {
+                ConnectionSecret::Temporary(code) => Some((pin, code)),
+                ConnectionSecret::Security(_) => None,
+            }))
+    }
+
+    pub fn remembered_secret(
+        &self,
+        addr: SocketAddr,
+    ) -> Result<Option<(HostIdentity, ConnectionSecret)>, StoreError> {
+        let _lock = self.lock_credentials()?;
         let Some((identity, true)) = self.lan_row(addr)? else {
             return Ok(None);
         };
         let pin = identity.parse()?;
-        let Ok(secret) = read_secret(&remote_account(addr, pin)) else {
-            return Ok(None);
-        };
+        let secret = read_secret(&remote_account(addr, pin))?;
         secret
-            .map(|value| Ok((pin, AccessCode::parse(&value)?)))
+            .map(|value| Ok((pin, ConnectionSecret::from_keyring(&value)?)))
             .transpose()
     }
 
@@ -256,8 +395,27 @@ impl Store {
         addr: SocketAddr,
         pin: HostIdentity,
         remember: Option<&AccessCode>,
-    ) -> Result<(), StoreError> {
-        let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+    ) -> Result<bool, StoreError> {
+        self.record_connection(addr, pin, remember.map(AccessCode::as_bytes))
+    }
+
+    pub fn connected_secret(
+        &self,
+        addr: SocketAddr,
+        pin: HostIdentity,
+        remember: Option<&ConnectionSecret>,
+    ) -> Result<bool, StoreError> {
+        let encoded = remember.map(ConnectionSecret::keyring_bytes);
+        self.record_connection(addr, pin, encoded.as_ref().map(|bytes| bytes.as_slice()))
+    }
+
+    fn record_connection(
+        &self,
+        addr: SocketAddr,
+        pin: HostIdentity,
+        remember: Option<&[u8]>,
+    ) -> Result<bool, StoreError> {
+        let _lock = self.lock_credentials()?;
         let previous = self.lan_row(addr)?;
         if let Some((identity, _)) = &previous
             && identity.parse::<HostIdentity>()? != pin
@@ -267,25 +425,20 @@ impl Store {
         let had_password = previous.is_some_and(|(_, remembered)| remembered);
         let account = remote_account(addr, pin);
         let credential_result = match remember {
-            Some(code) => entry(&account)
-                .and_then(|entry| entry.set_secret(code.as_bytes()).map_err(StoreError::from)),
-            None if had_password => delete_secret(&account),
+            Some(code) => {
+                entry(&account).and_then(|entry| entry.set_secret(code).map_err(StoreError::from))
+            }
             None => Ok(()),
         };
-        let remembered = if credential_result.is_ok() {
-            remember.is_some()
-        } else {
-            had_password
-        };
-        transaction.execute(
+        let remembered = had_password || remember.is_some() && credential_result.is_ok();
+        self.db.execute(
             "INSERT INTO lan_recent (endpoint, label, identity, remembered, connected_at)
              VALUES (?1, ?1, ?2, ?3, unixepoch())
              ON CONFLICT(endpoint) DO UPDATE SET remembered=excluded.remembered,
              connected_at=excluded.connected_at",
             params![addr.to_string(), pin.to_string(), remembered],
         )?;
-        transaction.commit()?;
-        credential_result
+        credential_result.map(|()| remembered)
     }
 
     pub fn rename(&self, addr: SocketAddr, label: &str) -> Result<(), StoreError> {
@@ -329,10 +482,11 @@ impl Store {
     }
 
     pub fn forget(&self, addr: SocketAddr, remove_recent: bool) -> Result<(), StoreError> {
-        let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
+        let _lock = self.lock_credentials()?;
         if let Some((pin, true)) = self.lan_row(addr)? {
             delete_secret(&remote_account(addr, pin.parse()?))?;
         }
+        let transaction = Transaction::new_unchecked(&self.db, TransactionBehavior::Immediate)?;
         transaction.execute(
             if remove_recent {
                 "DELETE FROM lan_recent WHERE endpoint=?1"
@@ -436,7 +590,7 @@ pub fn directory_host() -> Result<(AccessCode, HostPairing), StoreError> {
 
 fn host_credential(account: &str) -> Result<(AccessCode, HostPairing), StoreError> {
     let store = Store::open()?;
-    let _lock = Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
+    let _lock = store.lock_credentials()?;
     if let Some(bytes) = read_secret(account)? {
         let (version, payload) = bytes.split_first().ok_or(StoreError::Invalid)?;
         if *version != PROFILE_VERSION || payload.len() <= 6 {
@@ -454,10 +608,14 @@ fn host_credential(account: &str) -> Result<(AccessCode, HostPairing), StoreErro
 }
 
 pub fn save_local_host(code: &AccessCode, pairing: &HostPairing) -> Result<(), StoreError> {
+    let store = Store::open()?;
+    let _lock = store.lock_credentials()?;
     save_host_credential(HOST_ACCOUNT, code, pairing)
 }
 
 pub fn save_directory_host(code: &AccessCode, pairing: &HostPairing) -> Result<(), StoreError> {
+    let store = Store::open()?;
+    let _lock = store.lock_credentials()?;
     save_host_credential(DIRECTORY_HOST_ACCOUNT, code, pairing)
 }
 

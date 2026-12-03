@@ -31,11 +31,13 @@ final class DesktopSettings {
     this.directory = '',
     this.forceRelay = false,
     this.lanAllowed = true,
+    this.lanDiscoveryDisabled = false,
+    this.idReceiveDisabled = false,
     this.address = '',
     this.port = 53980,
     this.source = '',
     this.shareRoot = '',
-    this.allowShell = false,
+    bool allowShell = false,
     this.approvalPolicy = ApprovalPolicy.manual,
     this.downloadRoot = '',
     this.quality = 'auto',
@@ -45,7 +47,7 @@ final class DesktopSettings {
     this.videoCodec = DesktopVideoCodec.auto,
     this.softwareEncoding = false,
     this.permissions = const DesktopPermissions(),
-  });
+  }) : allowShell = allowShell && approvalPolicy != ApprovalPolicy.trustedOnly;
 
   factory DesktopSettings.fromJson(Map<String, Object?> json) {
     final video = json['video'] as Map?;
@@ -61,6 +63,8 @@ final class DesktopSettings {
       directory: json['directory'] as String,
       forceRelay: json['force_relay'] == true,
       lanAllowed: json['lan_allowed'] == true,
+      lanDiscoveryDisabled: json['lan_discovery_disabled'] == true,
+      idReceiveDisabled: json['id_receive_disabled'] == true,
       address: json['address'] as String,
       port: json['port'] as int,
       source: json['source'] as String,
@@ -86,6 +90,8 @@ final class DesktopSettings {
   final bool useSelfHosted,
       forceRelay,
       lanAllowed,
+      lanDiscoveryDisabled,
+      idReceiveDisabled,
       allowShell,
       softwareEncoding;
   final ApprovalPolicy approvalPolicy;
@@ -106,33 +112,46 @@ final class DesktopSettings {
   String? activeDirectory(String defaultDirectory) =>
       normalizeDirectoryOrigin(useSelfHosted ? directory : defaultDirectory);
 
-  DesktopSettings withLanListener({String? address, int? port}) =>
-      DesktopSettings(
-        useSelfHosted: useSelfHosted,
-        directory: directory,
-        forceRelay: forceRelay,
-        lanAllowed: lanAllowed,
-        address: address ?? this.address,
-        port: port ?? this.port,
-        source: source,
-        shareRoot: shareRoot,
-        allowShell: allowShell,
-        approvalPolicy: approvalPolicy,
-        downloadRoot: downloadRoot,
-        quality: quality,
-        fps: fps,
-        streamResolution: streamResolution,
-        maxVideoMbps: maxVideoMbps,
-        videoCodec: videoCodec,
-        softwareEncoding: softwareEncoding,
-        permissions: permissions,
-      );
+  DesktopSettings withLanListener({
+    String? address,
+    int? port,
+    bool? lanAllowed,
+    bool? lanDiscoveryDisabled,
+    bool? idReceiveDisabled,
+    bool? allowShell,
+    ApprovalPolicy? approvalPolicy,
+    DesktopPermissions? permissions,
+    bool? softwareEncoding,
+  }) => DesktopSettings(
+    useSelfHosted: useSelfHosted,
+    directory: directory,
+    forceRelay: forceRelay,
+    lanAllowed: lanAllowed ?? this.lanAllowed,
+    lanDiscoveryDisabled: lanDiscoveryDisabled ?? this.lanDiscoveryDisabled,
+    idReceiveDisabled: idReceiveDisabled ?? this.idReceiveDisabled,
+    address: address ?? this.address,
+    port: port ?? this.port,
+    source: source,
+    shareRoot: shareRoot,
+    allowShell: allowShell ?? this.allowShell,
+    approvalPolicy: approvalPolicy ?? this.approvalPolicy,
+    downloadRoot: downloadRoot,
+    quality: quality,
+    fps: fps,
+    streamResolution: streamResolution,
+    maxVideoMbps: maxVideoMbps,
+    videoCodec: videoCodec,
+    softwareEncoding: softwareEncoding ?? this.softwareEncoding,
+    permissions: permissions ?? this.permissions,
+  );
 
   Map<String, Object?> toJson() => {
     'use_self_hosted': useSelfHosted,
     'directory': directory,
     if (forceRelay) 'force_relay': true,
     'lan_allowed': lanAllowed,
+    if (lanDiscoveryDisabled) 'lan_discovery_disabled': true,
+    if (idReceiveDisabled) 'id_receive_disabled': true,
     'address': address,
     'port': port,
     'source': source,
@@ -159,13 +178,16 @@ final class DesktopSettings {
 final class LanTarget {
   const LanTarget(this.address, this.port);
 
-  factory LanTarget.fromInput(String input, int defaultPort) {
+  factory LanTarget.fromInput(String input, int defaultPort) =>
+      LanTarget.fromFields(input, defaultPort.toString());
+
+  factory LanTarget.fromFields(String input, String separatePort) {
     final value = input.trim().replaceAll('：', ':');
     final bracketed = RegExp(r'^\[([^\]]+)\]\s*(?::(.*))?$').firstMatch(value);
     if (bracketed != null) {
       return LanTarget(
         bracketed[1]!.trim(),
-        bracketed[2]?.trim() ?? defaultPort.toString(),
+        bracketed[2]?.trim() ?? separatePort,
       );
     }
     final first = value.indexOf(':');
@@ -175,7 +197,7 @@ final class LanTarget {
         value.substring(first + 1).trim(),
       );
     }
-    return LanTarget(value, defaultPort.toString());
+    return LanTarget(value, separatePort);
   }
 
   final String address, port;

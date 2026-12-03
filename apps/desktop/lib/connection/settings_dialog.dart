@@ -117,6 +117,8 @@ class _SettingsDialogState extends State<SettingsDialog> {
       directory: origin ?? '',
       forceRelay: _forceRelay,
       lanAllowed: _lan,
+      lanDiscoveryDisabled: _initial.lanDiscoveryDisabled,
+      idReceiveDisabled: _initial.idReceiveDisabled,
       address: _address,
       port: validPort ? port : _initial.port,
       source: _source,

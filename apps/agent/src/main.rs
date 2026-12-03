@@ -41,25 +41,58 @@ or system picker must be selected explicitly for live capture.
 The probe reads one six-character code from stdin.
 ";
 
+#[cfg(target_os = "macos")]
+fn main() -> ExitCode {
+    let worker = std::thread::spawn(|| {
+        let result = std::panic::catch_unwind(run_cli).unwrap_or(ExitCode::FAILURE);
+        nexdesk_platform::stop_agent_loop();
+        result
+    });
+    nexdesk_platform::run_agent_loop();
+    worker.join().unwrap_or(ExitCode::FAILURE)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn main() -> ExitCode {
+    run_cli()
+}
+
 #[tokio::main]
-async fn main() -> ExitCode {
-    if let Err(error) = run().await {
-        eprintln!("NexDesk agent: {error}");
+async fn run_cli() -> ExitCode {
+    let args = env::args().skip(1).collect::<Vec<_>>();
+    if let Err(error) = run(&args).await {
+        if matches!(args.as_slice(), [command, options @ ..] if command == "host" && options.iter().any(|arg| arg == "--managed"))
+        {
+            use nexdesk_store::StoreError;
+            let code = match error.downcast_ref::<StoreError>() {
+                Some(StoreError::Credentials(_)) => "credential_store",
+                Some(StoreError::CredentialLock(_)) => "credential_lock",
+                Some(StoreError::DataDirectory | StoreError::Database(_)) => "storage",
+                Some(StoreError::Invalid | StoreError::Pairing(_)) => "credential_data",
+                _ => "receiver_start",
+            };
+            desktop_host::report(serde_json::json!({"event":"receiver_error", "code":code}));
+        } else {
+            eprintln!("NexDesk agent: {error}");
+        }
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
 }
 
-async fn run() -> Result<(), Box<dyn std::error::Error>> {
+async fn run(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     nexdesk_platform::initialize();
-    let args = env::args().skip(1).collect::<Vec<_>>();
-    match args.as_slice() {
+    match args {
         [command, options @ ..] if command == "serve" => {
             let options = serve_options(options, false)?;
             server::run(options).await?;
         }
         [command, options @ ..] if command == "host" => {
             let options = serve_options(options, true)?;
+            #[cfg(target_os = "windows")]
+            if options.managed {
+                nexdesk_platform::prepare_managed_receiver();
+            }
             server::run(options).await?;
         }
         [command, kind] if command == "sources" => {

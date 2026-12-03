@@ -9,7 +9,16 @@ mod native;
 
 mod audio;
 mod clipboard;
+#[cfg_attr(target_os = "windows", path = "cursor_windows.rs")]
+#[cfg_attr(target_os = "macos", path = "cursor_macos.rs")]
+#[cfg_attr(target_os = "linux", path = "cursor_x11.rs")]
+#[allow(unsafe_code)]
+mod cursor;
 mod display;
+pub use cursor::SystemCursor;
+#[cfg(target_os = "macos")]
+pub use cursor::{run_agent_loop, stop_agent_loop};
+pub mod network;
 
 pub use audio::{
     AUDIO_CHANNELS, AUDIO_RATE, AUDIO_SAMPLES, AudioCapture, AudioOutput, AudioStatus,
@@ -19,6 +28,8 @@ pub use display::{DisplayMode, Monitor};
 
 #[cfg(target_os = "macos")]
 pub use native::capture_display_ids;
+#[cfg(target_os = "windows")]
+pub use native::prepare_managed_receiver;
 pub use native::{NativeInput, initialize, request_permissions, screen_region};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

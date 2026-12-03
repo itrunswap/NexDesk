@@ -180,7 +180,56 @@ class SessionWindows {
   }
 
   static void HandleChild(FlMethodChannel*, FlMethodCall* call, gpointer data) {
-    if (g_strcmp0(fl_method_call_get_name(call), "close") != 0) {
+    const auto* name = fl_method_call_get_name(call);
+    if (g_strcmp0(name, "fitFrame") == 0) {
+      GtkWindow* window = GTK_WINDOW(data);
+      FlValue* dims = fl_method_call_get_args(call);
+      if (!dims || fl_value_get_type(dims) != FL_VALUE_TYPE_LIST || fl_value_get_length(dims) != 2) {
+        respond(call, false);
+        return;
+      }
+      const auto w = session_id(fl_value_get_list_value(dims, 0));
+      const auto h = session_id(fl_value_get_list_value(dims, 1));
+      GdkWindow* native = gtk_widget_get_window(GTK_WIDGET(window));
+      auto* screen = native ? gdk_display_get_monitor_at_window(gdk_window_get_display(native), native) : nullptr;
+      if (!screen || w < 1 || w > 8192 || h < 1 || h > 8192 || (gdk_window_get_state(native) & GDK_WINDOW_STATE_FULLSCREEN)) {
+        respond(call, false);
+        return;
+      }
+      GdkRectangle work{}, frame{};
+      gdk_monitor_get_workarea(screen, &work);
+      gdk_window_get_frame_extents(native, &frame);
+      gint current_w, current_h;
+      gtk_window_get_size(window, &current_w, &current_h);
+      const double scale = gtk_widget_get_scale_factor(GTK_WIDGET(window));
+      const double width = w / scale, height = h / scale;
+      const double factor = MIN(1.0, MIN((work.width - MAX(0, frame.width-current_w)) / width,
+                                         (work.height - MAX(0, frame.height-current_h)) / height));
+      if (factor > 0) {
+        gtk_window_unmaximize(window);
+        gtk_window_resize(window, MAX(1, static_cast<int>(width*factor)), MAX(1, static_cast<int>(height*factor)));
+      }
+      respond(call, factor > 0);
+      return;
+    }
+    if (g_strcmp0(name, "minimize") == 0) {
+      gtk_window_iconify(GTK_WINDOW(data));
+      respond(call, true);
+      return;
+    }
+    if (g_strcmp0(name, "displayPreferences") == 0) {
+      auto* child = static_cast<Child*>(g_object_get_data(G_OBJECT(data), "nexdesk-session-child"));
+      fl_method_channel_invoke_method(child->owner->channel_, name, fl_method_call_get_args(call),
+          nullptr, [](GObject* source, GAsyncResult* result, gpointer original) {
+            g_autoptr(FlMethodResponse) response = fl_method_channel_invoke_method_finish(
+                FL_METHOD_CHANNEL(source), result, nullptr);
+            if (response) fl_method_call_respond(FL_METHOD_CALL(original), response, nullptr);
+            else fl_method_call_respond_error(FL_METHOD_CALL(original), "unavailable", nullptr, nullptr, nullptr);
+            g_object_unref(original);
+          }, g_object_ref(call));
+      return;
+    }
+    if (g_strcmp0(name, "close") != 0) {
       fl_method_call_respond_not_implemented(call, nullptr);
       return;
     }

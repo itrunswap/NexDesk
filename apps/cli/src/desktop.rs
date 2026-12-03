@@ -352,7 +352,7 @@ pub(crate) async fn run(connected: ConnectedDesktop, backend: Backend) -> Result
                     let Some(frame) = frame? else { break };
                     if last.elapsed() >= cadence && size.0 >= 12 && size.1 >= 5 {
                         last = tokio::time::Instant::now();
-                        ui.layout = Some(renderer.draw(&frame, live.viewport, size.0, size.1, &mut out)?);
+                        ui.layout = renderer.draw(&frame, live.viewport, size.0, size.1, &mut out)?;
                         ui.line(&mut out, &live, backend, size)?;
                     }
                 }

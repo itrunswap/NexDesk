@@ -205,6 +205,13 @@ impl Incoming {
                         return Ok(None);
                     }
                 }
+                Err(error)
+                    if error.kind() == io::ErrorKind::Unsupported
+                        || cfg!(windows) && matches!(error.raw_os_error(), Some(1 | 50)) =>
+                {
+                    // Replacing a name after checking it would race another writer.
+                    return Err(FileError::UnsupportedDestination);
+                }
                 Err(error) => return Err(error.into()),
             }
         }

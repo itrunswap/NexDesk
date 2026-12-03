@@ -42,6 +42,13 @@ connect.onclick = async () => {
   const media = new MediaStream();
   picture.srcObject = media;
   current.ontrack = (event) => {
+    if (event.track.kind === "video" && "jitterBufferTarget" in event.receiver) {
+      try {
+        event.receiver.jitterBufferTarget = 0;
+      } catch {
+        // Older embedded browsers may expose a read-only playout target.
+      }
+    }
     media.addTrack(event.track);
     if (event.track.kind === "audio") audio.disabled = false;
   };

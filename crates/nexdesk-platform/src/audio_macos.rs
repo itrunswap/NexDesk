@@ -393,14 +393,14 @@ unsafe extern "C" fn recycled(context: *mut c_void, _: QueueHandle, buffer: *mut
 
 struct Playback {
     queue: NonNull<c_void>,
-    _context: Box<SyncSender<usize>>,
+    context: NonNull<SyncSender<usize>>,
     available: Receiver<usize>,
 }
 
 impl Playback {
     fn open() -> Option<Self> {
         let (free, available) = mpsc::sync_channel(4);
-        let mut context = Box::new(free);
+        let context = NonNull::from(Box::leak(Box::new(free)));
         let format = StreamFormat {
             sample_rate: f64::from(AUDIO_RATE),
             format: u32::from_be_bytes(*b"lpcm"),
@@ -413,24 +413,26 @@ impl Playback {
             reserved: 0,
         };
         let mut handle = ptr::null_mut();
-        // SAFETY: The queue copies the format and the callback context remains boxed until disposal.
-        if unsafe {
+        // SAFETY: The queue copies the format and the shared callback context lives on the heap.
+        let status = unsafe {
             AudioQueueNewOutput(
                 &format,
                 recycled,
-                ptr::from_mut(&mut *context).cast(),
+                context.as_ptr().cast(),
                 ptr::null(),
                 ptr::null(),
                 0,
                 &mut handle,
             )
-        } != 0
-        {
+        };
+        let Some(queue) = NonNull::new(handle).filter(|_| status == 0) else {
+            // SAFETY: Queue creation failed; no callback owns the allocation.
+            drop(unsafe { Box::from_raw(context.as_ptr()) });
             return None;
-        }
+        };
         let playback = Self {
-            queue: NonNull::new(handle)?,
-            _context: context,
+            queue,
+            context,
             available,
         };
         for _ in 0..4 {
@@ -443,7 +445,10 @@ impl Playback {
             {
                 return None;
             }
-            playback._context.try_send(buffer as usize).ok()?;
+            // SAFETY: The allocation lives until playback disposes of the queue.
+            unsafe { playback.context.as_ref() }
+                .try_send(buffer as usize)
+                .ok()?;
         }
         Some(playback)
     }
@@ -465,8 +470,11 @@ impl Playback {
 
 impl Drop for Playback {
     fn drop(&mut self) {
-        // SAFETY: Immediate disposal stops callbacks before the boxed context is dropped.
-        unsafe { AudioQueueDispose(self.queue.as_ptr(), 1) };
+        // SAFETY: Successful immediate disposal stops callbacks. If it fails,
+        // CoreAudio may still access the context, so leave that allocation alive.
+        if unsafe { AudioQueueDispose(self.queue.as_ptr(), 1) } == 0 {
+            drop(unsafe { Box::from_raw(self.context.as_ptr()) });
+        }
     }
 }
 

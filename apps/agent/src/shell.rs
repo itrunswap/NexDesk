@@ -10,7 +10,7 @@ use nexdesk_session::{
     terminal::{CHUNK, Reply, Request, Size},
 };
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 
 #[allow(unsafe_code)]
 #[cfg_attr(unix, path = "shell_unix.rs")]
@@ -22,6 +22,9 @@ pub(crate) fn ordinary_user() -> bool {
 }
 
 pub(crate) async fn serve(mut pipe: ControlPipe, mut stopped: watch::Receiver<bool>) {
+    if *stopped.borrow() {
+        return;
+    }
     let packet = tokio::select! {
         biased;
         _ = stopped.changed() => return,
@@ -37,21 +40,26 @@ pub(crate) async fn serve(mut pipe: ControlPipe, mut stopped: watch::Receiver<bo
     let pty = tokio::task::spawn_blocking(move || Pty::start(size));
     let Some(Ok(pty)) = (tokio::select! {
         biased;
-        _ = stopped.changed() => None,
+        _ = stopped.changed() => return,
         ready = pty => ready.ok(),
     }) else {
-        let _ = send(&pipe, id, Reply::Unavailable, Vec::new());
+        finish(&pipe, &stopped, id, Reply::Unavailable);
         return;
     };
-    if !send(&pipe, id, Reply::Opened, Vec::new()) {
+    let opened = tokio::select! {
+        biased;
+        _ = stopped.changed() => false,
+        sent = send(&pipe, id, Reply::Opened, Vec::new()) => sent,
+    };
+    if !opened {
         return;
     }
     let Pty {
-        mut process,
+        resize,
+        mut process_done,
         mut output,
         input,
     } = pty;
-    let mut process_check = tokio::time::interval(Duration::from_millis(200));
     loop {
         tokio::select! {
             biased;
@@ -63,35 +71,52 @@ pub(crate) async fn serve(mut pipe: ControlPipe, mut stopped: watch::Receiver<bo
                         if input.try_send(bytes).is_err() { break }
                     }
                     Request::Resize { size } if size.valid() && bytes.is_empty() => {
-                        if process.resize(size).is_err() { break }
+                        if resize.send(size).is_err() { break }
                     }
                     _ => break,
                 }
             }
             frame = output.recv() => {
                 let Some(data) = frame else { break };
-                if !send(&pipe, id, Reply::Output, data) { break }
+                let sent = tokio::select! {
+                    biased;
+                    _ = stopped.changed() => false,
+                    sent = send(&pipe, id, Reply::Output, data) => sent,
+                };
+                if !sent { break }
             }
-            _ = process_check.tick() => {
-                if process.has_exited() { break }
-            }
+            _ = &mut process_done => break,
         }
     }
     drop(input);
     drop(output);
-    let _ = tokio::task::spawn_blocking(move || drop(process)).await;
-    let _ = send(&pipe, id, Reply::Ended, Vec::new());
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(resize);
+    if finish(&pipe, &stopped, id, Reply::Ended) {
+        tokio::select! {
+            _ = stopped.changed() => {},
+            _ = tokio::time::sleep(Duration::from_millis(50)) => {},
+        }
+    }
 }
 
-fn send(pipe: &ControlPipe, id: u64, reply: Reply, data: Vec<u8>) -> bool {
-    encode(id, &reply, data).is_some_and(|packet| pipe.send(&packet))
+fn finish(pipe: &ControlPipe, stopped: &watch::Receiver<bool>, id: u64, reply: Reply) -> bool {
+    !*stopped.borrow() && encode(id, &reply, Vec::new()).is_some_and(|packet| pipe.send(&packet))
+}
+
+async fn send(pipe: &ControlPipe, id: u64, reply: Reply, data: Vec<u8>) -> bool {
+    let Some(packet) = encode(id, &reply, data) else {
+        return false;
+    };
+    tokio::time::timeout(Duration::from_secs(8), pipe.send_wait(&packet))
+        .await
+        .unwrap_or(false)
 }
 
 struct Pty {
     output: mpsc::Receiver<Vec<u8>>,
     input: mpsc::Sender<Vec<u8>>,
-    process: Process,
+    resize: watch::Sender<Size>,
+    process_done: oneshot::Receiver<()>,
 }
 
 struct Process {
@@ -161,8 +186,17 @@ impl Pty {
             child,
             scope,
         };
+        let (resize, sizes) = watch::channel(size);
+        let (done, process_done) = oneshot::channel();
+        thread::Builder::new()
+            .name("nexdesk-pty-process".into())
+            .spawn(move || {
+                process.run(sizes);
+                let _ = done.send(());
+            })?;
         Ok(Self {
-            process,
+            resize,
+            process_done,
             output,
             input,
         })
@@ -170,6 +204,25 @@ impl Pty {
 }
 
 impl Process {
+    fn run(mut self, mut sizes: watch::Receiver<Size>) {
+        loop {
+            match sizes.has_changed() {
+                Err(_) => return,
+                Ok(true) => {
+                    let size = *sizes.borrow_and_update();
+                    if self.master.resize(dimensions(size)).is_err() {
+                        return;
+                    }
+                }
+                Ok(false) => {}
+            }
+            if self.has_exited() {
+                return;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     fn has_exited(&mut self) -> bool {
         #[cfg(unix)]
         {
@@ -179,11 +232,6 @@ impl Process {
         {
             self.child.try_wait().is_ok_and(|status| status.is_some())
         }
-    }
-
-    fn resize(&self, size: Size) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        self.master.resize(dimensions(size))?;
-        Ok(())
     }
 }
 
@@ -230,4 +278,70 @@ fn command() -> io::Result<CommandBuilder> {
     }
     command.env("TERM", "xterm");
     Ok(command)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nexdesk_media::{
+        CaptureTarget, Codec, ControllerOffer, DesktopMediaSettings, HostMedia, IceOptions,
+        MediaConfig,
+    };
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[ignore = "requires local ICE and an ordinary user with PTY access"]
+    async fn revoking_an_active_shell_does_not_wait_for_sctp_drain()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert!(ordinary_user());
+        let capture = CaptureTarget::Pattern;
+        let media = HostMedia::new(MediaConfig {
+            capture,
+            codec: Codec::H264,
+            fps: 2,
+            audio_probe: false,
+            #[cfg(windows)]
+            prefer_mf_h264: false,
+        })?;
+        let offer = ControllerOffer::routed(IceOptions::Lan, true).await?;
+        let (_peer, answer, mut pipes) = media
+            .answer_routed(
+                offer.sdp(),
+                DesktopMediaSettings {
+                    capture,
+                    extended: true,
+                    audio: false,
+                    encoding: None,
+                },
+                IceOptions::Lan,
+                true,
+            )
+            .await?;
+        let mut view = offer.apply_answer(&answer).await?;
+        let mut shell = view.take_pipes().unwrap().shell.unwrap();
+        let (stop, stopped) = watch::channel(false);
+        let task = tokio::spawn(serve(pipes.shell.take().unwrap(), stopped));
+        assert!(tokio::time::timeout(Duration::from_secs(3), shell.wait_open()).await?);
+        assert!(
+            shell.send(
+                &encode(
+                    1,
+                    &Request::Open {
+                        size: Size { cols: 80, rows: 24 }
+                    },
+                    Vec::new()
+                )
+                .unwrap()
+            )
+        );
+        let opened = tokio::time::timeout(Duration::from_secs(5), shell.recv())
+            .await?
+            .unwrap();
+        assert!(matches!(
+            decode::<Reply>(&opened),
+            Some((1, Reply::Opened, _))
+        ));
+        stop.send(true)?;
+        tokio::time::timeout(Duration::from_millis(100), task).await??;
+        Ok(())
+    }
 }

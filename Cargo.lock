@@ -1773,8 +1773,6 @@ dependencies = [
 [[package]]
 name = "libwebrtc"
 version = "0.4.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2b6e26fa08edbea52912e9cdf49703a0f6a1ca220bd2e355212d8d76103fe2c8"
 dependencies = [
  "cxx",
  "jni",
@@ -1926,6 +1924,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "tokio-tungstenite",
  "windows-sys 0.61.2",
@@ -1972,11 +1971,15 @@ name = "nexdesk-directory"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
+ "hyper-util",
  "nexdesk-core",
  "reqwest",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tokio",
+ "tower-service",
+ "zeroize",
 ]
 
 [[package]]
@@ -2013,15 +2016,19 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "cxx",
+ "flate2",
  "libwebrtc",
  "nexdesk-core",
  "nexdesk-platform",
+ "objc2",
  "pkg-config",
  "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tokio",
  "tokio-stream",
  "webrtc-sys",
+ "webrtc-sys-build",
 ]
 
 [[package]]
@@ -2030,9 +2037,12 @@ version = "0.1.0"
 dependencies = [
  "arboard",
  "block2",
+ "cc",
  "dispatch2",
+ "libc",
  "libloading",
  "libpulse-binding",
+ "nexdesk-core",
  "objc2",
  "objc2-core-media",
  "objc2-foundation",
@@ -2081,6 +2091,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
 ]
 
@@ -2096,6 +2107,9 @@ dependencies = [
  "nexdesk-session",
  "rusqlite",
  "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
  "thiserror 2.0.21",
  "zeroize",
 ]
