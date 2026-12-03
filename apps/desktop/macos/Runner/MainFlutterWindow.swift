@@ -20,21 +20,12 @@ class MainFlutterWindow: NSWindow {
     let messenger = flutterViewController.engine.binaryMessenger
     let sessions = SessionWindows(messenger: messenger, homeWindow: self)
     self.sessions = sessions
-    background = NexDeskBackground(window: self, messenger: messenger) { [weak sessions] in
-      sessions?.hasWindows == true
-    }
+    background = NexDeskBackground(
+      window: self, messenger: messenger,
+      hasSessions: { [weak sessions] in sessions?.hasWindows == true },
+      dropFiles: { [weak self] urls in self?.remoteTexture?.drop(urls) ?? false })
 
     super.awakeFromNib()
-  }
-
-  override func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
-    sender.draggingSourceOperationMask.contains(.copy) ? .copy : []
-  }
-
-  override func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
-    let urls = sender.draggingPasteboard.readObjects(
-      forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
-    return remoteTexture?.drop(urls) ?? false
   }
 }
 
@@ -159,15 +150,18 @@ private final class SessionFlutterWindow: NSObject, NSWindowDelegate {
   }
 }
 
-private final class NexDeskBackground: NSObject, NSWindowDelegate {
+private final class NexDeskBackground: NSObject, NSWindowDelegate, NSDraggingDestination {
   private weak var window: NSWindow?
   private let channel: FlutterMethodChannel
   private var item: NSStatusItem?
   private let hasSessions: () -> Bool
+  private let dropFiles: ([URL]) -> Bool
 
-  init(window: NSWindow, messenger: FlutterBinaryMessenger, hasSessions: @escaping () -> Bool) {
+  init(window: NSWindow, messenger: FlutterBinaryMessenger,
+       hasSessions: @escaping () -> Bool, dropFiles: @escaping ([URL]) -> Bool) {
     self.window = window
     self.hasSessions = hasSessions
+    self.dropFiles = dropFiles
     self.channel = FlutterMethodChannel(name: "dev.nexdesk/background", binaryMessenger: messenger)
     super.init()
     window.delegate = self
@@ -222,6 +216,16 @@ private final class NexDeskBackground: NSObject, NSWindowDelegate {
         reply(FlutterMethodNotImplemented)
       }
     }
+  }
+
+  func draggingEntered(_ sender: NSDraggingInfo) -> NSDragOperation {
+    sender.draggingSourceOperationMask.contains(.copy) ? .copy : []
+  }
+
+  func performDragOperation(_ sender: NSDraggingInfo) -> Bool {
+    let urls = sender.draggingPasteboard.readObjects(
+      forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL] ?? []
+    return dropFiles(urls)
   }
 
   private func configureTray(_ enabled: Bool) {
