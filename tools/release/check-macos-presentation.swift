@@ -42,17 +42,18 @@ enum CheckMacPresentation {
     CVPixelBufferUnlockBaseAddress(source, [])
 
     let renderer = MacVideoRenderer()
-    let original = renderer.present(source, as: .standard)!
+    let original = renderer.present(source, as: .standard, accelerated: true)!
     precondition(original === source)
     let fit = VideoPresentation(sourceWidth: width, sourceHeight: height,
                                 targetWidth: 480, targetHeight: 72, liftShadows: false)
-    precondition(!fit.enlarges(width: 640, height: 360))
+    precondition(!fit.scales(width: 640, height: 360))
     precondition(!VideoPresentation(sourceWidth: width, sourceHeight: height, targetWidth: 500,
-                                    targetHeight: 72, liftShadows: false).enlarges(width: width, height: height))
-    let drawn = renderer.present(source, as: fit)!
+                                    targetHeight: 72, liftShadows: false).scales(width: width, height: height))
+    let drawn = renderer.present(source, as: fit, accelerated: true)!
     precondition(CVPixelBufferGetWidth(drawn) == 480 && CVPixelBufferGetHeight(drawn) == 72)
     let lifted = renderer.present(source, as: VideoPresentation(
-      sourceWidth: width, sourceHeight: height, targetWidth: 480, targetHeight: 72, liftShadows: true))!
+      sourceWidth: width, sourceHeight: height, targetWidth: 480, targetHeight: 72, liftShadows: true),
+      accelerated: true)!
 
     var maximumError = 0, previous = -1
     for (i, level) in levels.enumerated() {

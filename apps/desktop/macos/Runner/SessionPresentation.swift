@@ -228,9 +228,11 @@ final class MacNativeVideoRenderer {
     encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
     encoder.endEncoding()
     let completion = DispatchSemaphore(value: 0)
-    commands.addCompletedHandler { _ in
+    commands.addCompletedHandler { (_: MTLCommandBuffer) -> Void in
       // Keep both IOSurfaces and the cache views leased even after a timeout.
-      withExtendedLifetime((source, destination, luma, chroma, surface)) { completion.signal() }
+      withExtendedLifetime((source, destination, luma, chroma, surface)) {
+        _ = completion.signal()
+      }
     }
     commands.commit()
     guard completion.wait(timeout: .now() + .milliseconds(500)) == .success,
