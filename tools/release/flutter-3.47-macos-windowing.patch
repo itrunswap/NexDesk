@@ -1,0 +1,12 @@
+diff --git a/packages/flutter/lib/src/foundation/_features.dart b/packages/flutter/lib/src/foundation/_features.dart
+--- a/packages/flutter/lib/src/foundation/_features.dart
++++ b/packages/flutter/lib/src/foundation/_features.dart
+@@ -20,7 +20,7 @@
+ ///
+ /// See: https://github.com/flutter/flutter/issues/30701.
+ @internal
+-bool isWindowingEnabled = debugEnabledFeatureFlags.contains('windowing');
++const bool isWindowingEnabled = false;
+
+ /// Whether the accessibility evaluations feature is enabled for the current
+ /// application.

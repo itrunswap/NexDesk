@@ -98,6 +98,9 @@ jobs:
         run: |
           git clone --depth 1 --branch 3.47.0 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
           export PATH="$RUNNER_TEMP/flutter/bin:$PATH"
+          if [[ "$NEXDESK_PLATFORM" == macos ]]; then
+            git -C "$RUNNER_TEMP/flutter" apply "$GITHUB_WORKSPACE/tools/release/flutter-3.47-macos-windowing.patch"
+          fi
           flutter --suppress-analytics pub get --enforce-lockfile
           if [[ "$NEXDESK_PLATFORM" == macos ]]; then
             flutter build macos --release --no-pub --config-only

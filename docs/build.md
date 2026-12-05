@@ -64,9 +64,14 @@ $flutterRoot = Split-Path (Split-Path (Get-Command flutter.bat).Source)
 
 安装完整的 Xcode、命令行工具、Rust 和 Flutter。在目标架构的 Mac 上运行下列命令。Apple Silicon 选 `arm64`，Intel 选 `x64`。同一脚本也在 GitHub Actions 的两种原生 runner 上运行。
 
+Flutter 3.47.0 的 macOS 发布构建使用专用 SDK 副本固定关闭 Flutter 实验性多窗口，以避开 AOT 崩溃。独立会话窗由 Twinsill 的原生 macOS Runner 管理。[Flutter AOT 问题记录](https://github.com/flutter/flutter/issues/191575)
+
 ```sh
 rustup override set 1.96.0
 sudo xcodebuild -runFirstLaunch
+git clone --depth 1 --branch 3.47.0 https://github.com/flutter/flutter.git target/flutter-macos-release
+git -C target/flutter-macos-release apply "$PWD/tools/release/flutter-3.47-macos-windowing.patch"
+export PATH="$PWD/target/flutter-macos-release/bin:$PATH"
 bash tools/release/package-macos.sh
 ```
 

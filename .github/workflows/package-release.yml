@@ -146,6 +146,7 @@ jobs:
           rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
       - name: Build and package Linux desktop and directory
         run: |
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
           cargo build --locked --release -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli -p nexdesk-signaling
           target/release/twinsill-cli doctor
           target/release/twinsill-agent --version
@@ -198,6 +199,8 @@ jobs:
           Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
           Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
           $env:Path = "$(Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin');$env:Path"
+          cargo fetch --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           cargo build --locked --release -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli -p nexdesk-signaling
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           npm.cmd --prefix apps/web ci --no-audit --no-fund

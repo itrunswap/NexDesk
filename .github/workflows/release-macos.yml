@@ -72,6 +72,7 @@ jobs:
           sparse-checkout: |
             tools/release/package-macos.sh
             tools/release/check-macos-runtime.py
+            tools/release/flutter-3.47-macos-windowing.patch
           sparse-checkout-cone-mode: false
           persist-credentials: false
 
@@ -128,6 +129,8 @@ jobs:
           rustup toolchain install 1.96.0 --profile minimal
           rustup override set 1.96.0
           git clone --depth 1 --branch 3.47.0 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          # Flutter #191575 retains experimental windowing FFI structs in macOS AOT snapshots.
+          git -C "$RUNNER_TEMP/flutter" apply "$GITHUB_WORKSPACE/packaging/tools/release/flutter-3.47-macos-windowing.patch"
           echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
           "$RUNNER_TEMP/flutter/bin/flutter" --suppress-analytics --no-version-check precache --macos
 
