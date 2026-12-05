@@ -39,7 +39,7 @@
 
 ### 4. 屏幕分辨率显示「未授予物理分辨率权限」（图 1）
 
-- **根因**：不是没实现！[session_permissions.dart:7,33](file:///e:/workspace/myself/NexDesk/apps/desktop/lib/connection/session_permissions.dart#L7) 中主控端默认发起连接权限是 `SessionPermissions.everyday`（`capabilities = 35 = AUDIO(1) + CLIPBOARD(2) + TEXT(32)`），**默认未勾选 `DISPLAY(16)`**。即便被控端默认 `incoming = full (63)` 允许改分辨率，协商交集后仍无该权限，因此菜单灰显提示「未授予物理分辨率权限」。
+- **改造前根因**：主控默认的 `SessionPermissions.everyday` 未请求 `DISPLAY(16)`，即使被控端允许更改分辨率，协商后也没有该权限。当前默认请求包含显示权限，实际授权仍以被控端批准的权限为准。[会话默认权限](../apps/desktop/lib/connection/session_permissions.dart)
 
 ---
 
