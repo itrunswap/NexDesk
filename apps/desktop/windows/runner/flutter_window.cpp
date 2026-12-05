@@ -3,11 +3,13 @@
 #include <shellapi.h>
 #include <winver.h>
 
+#include <algorithm>
 #include <array>
 #include <optional>
 #include <string>
 #include <vector>
 
+#include <flutter/method_result_functions.h>
 #include <flutter/standard_method_codec.h>
 
 #include "flutter/generated_plugin_registrant.h"
@@ -100,6 +102,23 @@ bool ConfigureStartup(bool enabled) {
   return status == ERROR_SUCCESS;
 }
 
+void MigrateStartupExecutable() {
+  const auto command = StartupCommand();
+  constexpr wchar_t current_name[] = L"twinsill_desktop.exe\"";
+  const auto offset = command.size() >= std::size(current_name) - 1
+                          ? command.size() - (std::size(current_name) - 1)
+                          : std::wstring::npos;
+  if (offset == std::wstring::npos || command.compare(offset, std::wstring::npos, current_name) != 0) return;
+  std::array<wchar_t, 32768> value{};
+  DWORD size = static_cast<DWORD>(value.size() * sizeof(wchar_t));
+  if (RegGetValueW(HKEY_CURRENT_USER, kLoginItems, L"NexDesk", RRF_RT_REG_SZ,
+                   nullptr, value.data(), &size) != ERROR_SUCCESS) return;
+  // Keep the same Run entry so Windows remembers the user's startup setting.
+  if (command.substr(0, offset) + L"nexdesk_desktop.exe\"" == value.data()) {
+    ConfigureStartup(true);
+  }
+}
+
 int64_t SessionId(const flutter::EncodableValue* value) {
   if (!value) return 0;
   if (const auto* id = std::get_if<int64_t>(value)) return *id;
@@ -118,11 +137,35 @@ std::wstring SessionTitle(const std::string& text) {
                       output.data(), count);
   return output;
 }
+
+bool FitSessionFrame(HWND window, const flutter::EncodableValue* arguments) {
+  const auto* dims = arguments ? std::get_if<flutter::EncodableList>(arguments) : nullptr;
+  if (!dims || dims->size() != 2) return false;
+  const auto w = SessionId(&(*dims)[0]), h = SessionId(&(*dims)[1]);
+  if (w < 1 || w > 8192 || h < 1 || h > 8192) return false;
+  MONITORINFO monitor = {sizeof(MONITORINFO)};
+  if (!GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &monitor)) return false;
+  if (IsZoomed(window)) ShowWindow(window, SW_RESTORE);
+  RECT outer{}, client{};
+  if (!GetWindowRect(window, &outer) || !GetClientRect(window, &client)) return false;
+  const auto& work = monitor.rcWork;
+  const LONG border_x = outer.right - outer.left - client.right;
+  const LONG border_y = outer.bottom - outer.top - client.bottom;
+  const double scale = (std::min)({1.0, (work.right-work.left-border_x) / static_cast<double>(w),
+                                   (work.bottom-work.top-border_y) / static_cast<double>(h)});
+  if (scale <= 0) return false;
+  const LONG width = border_x + static_cast<LONG>(w * scale);
+  const LONG height = border_y + static_cast<LONG>(h * scale);
+  const LONG x = std::clamp(outer.left, work.left, work.right-width);
+  const LONG y = std::clamp(outer.top, work.top, work.bottom-height);
+  return SetWindowPos(window, nullptr, x, y, width, height, SWP_NOZORDER | SWP_NOACTIVATE) != 0;
+}
 }  // namespace
 
 FlutterWindow::FlutterWindow(const flutter::DartProject& project,
                              FlutterWindow* home, int64_t session_id)
-    : project_(project), home_(home), session_id_(session_id) {}
+    : Win32Window(home == nullptr),
+      project_(project), home_(home), session_id_(session_id) {}
 
 FlutterWindow::~FlutterWindow() { Destroy(); }
 
@@ -147,9 +190,11 @@ bool FlutterWindow::OnCreate() {
                             flutter_controller_->engine()->GetRegistrarForPlugin("NexDeskM1"));
   preview_texture_ = std::make_unique<PreviewTexture>(registrar, GetHandle());
   if (!home_) {
+    MigrateStartupExecutable();
     taskbar_created_ = RegisterWindowMessageW(L"TaskbarCreated");
     ConfigureTray(TrayPreference());
     RegisterBackgroundChannel();
+    RegisterWindowChannel();
   }
   RegisterSessionChannel();
   SetChildContent(flutter_controller_->view()->GetNativeWindow());
@@ -171,7 +216,10 @@ void FlutterWindow::OnDestroy() {
     PostMessageW(home_->GetHandle(), kSessionClosed,
                  static_cast<WPARAM>(session_id_), 0);
   }
+  if (session_channel_) session_channel_->SetMethodCallHandler(nullptr);
   session_channel_.reset();
+  if (window_channel_) window_channel_->SetMethodCallHandler(nullptr);
+  window_channel_.reset();
   sessions_.clear();
   ConfigureTray(false);
   background_channel_.reset();
@@ -181,6 +229,42 @@ void FlutterWindow::OnDestroy() {
   }
 
   Win32Window::OnDestroy();
+}
+
+void FlutterWindow::RegisterWindowChannel() {
+  window_channel_ = std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+      flutter_controller_->engine()->messenger(), "dev.nexdesk/window",
+      &flutter::StandardMethodCodec::GetInstance());
+  window_channel_->SetMethodCallHandler([this](const auto& call, auto result) {
+    const HWND window = GetHandle();
+    if (!window) {
+      result->Success(flutter::EncodableValue(false));
+      return;
+    }
+    const auto& method = call.method_name();
+    bool success = true;
+    if (method == "startDrag") {
+      POINT cursor{};
+      success = (GetKeyState(VK_LBUTTON) & 0x8000) && GetCursorPos(&cursor);
+      if (success) {
+        ReleaseCapture();
+        success = PostMessageW(window, WM_NCLBUTTONDOWN, HTCAPTION,
+                               MAKELPARAM(cursor.x, cursor.y)) != 0;
+      }
+    } else if (method == "minimize") {
+      ShowWindow(window, SW_MINIMIZE);
+    } else if (method == "toggleMaximize") {
+      ShowWindow(window, IsZoomed(window) ? SW_RESTORE : SW_MAXIMIZE);
+    } else if (method == "isMaximized") {
+      success = IsZoomed(window) != 0;
+    } else if (method == "close") {
+      success = PostMessageW(window, WM_CLOSE, 0, 0) != 0;
+    } else {
+      result->NotImplemented();
+      return;
+    }
+    result->Success(flutter::EncodableValue(success));
+  });
 }
 
 void FlutterWindow::RegisterSessionChannel() {
@@ -194,6 +278,24 @@ void FlutterWindow::RegisterSessionChannel() {
       success = OpenSession(call.arguments());
     } else if (!home_ && (method == "focus" || method == "requestClose")) {
       success = FocusSession(SessionId(call.arguments()), method == "requestClose");
+    } else if (home_ && method == "fitFrame") {
+      success = FitSessionFrame(GetHandle(), call.arguments());
+    } else if (home_ && method == "minimize") {
+      ShowWindow(GetHandle(), SW_MINIMIZE);
+      success = true;
+    } else if (home_ && method == "displayPreferences" && call.arguments()) {
+      if (!home_->session_channel_) {
+        result->Success();
+        return;
+      }
+      using Value = flutter::EncodableValue;
+      std::shared_ptr<flutter::MethodResult<Value>> reply(std::move(result));
+      home_->session_channel_->InvokeMethod(method, std::make_unique<Value>(*call.arguments()),
+          std::make_unique<flutter::MethodResultFunctions<Value>>(
+              [reply](const Value* value) { value ? reply->Success(*value) : reply->Success(); },
+              [reply](const std::string&, const std::string&, const Value*) { reply->Success(); },
+              [reply]() { reply->NotImplemented(); }));
+      return;
     } else if (home_ && method == "close") {
       // Let the channel reply before the message loop destroys this engine.
       success = PostMessageW(GetHandle(), kCloseSession, 0, 0) != 0;
@@ -251,7 +353,7 @@ bool FlutterWindow::ConfigureTray(bool enabled) {
     data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     data.uCallbackMessage = kTrayEvent;
     data.hIcon = LoadIconW(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_APP_ICON));
-    wcscpy_s(data.szTip, L"NexDesk");
+    wcscpy_s(data.szTip, L"邻窗 Twinsill");
   }
   if (!Shell_NotifyIconW(enabled ? NIM_ADD : NIM_DELETE, &data) && enabled) {
     return false;
@@ -263,8 +365,8 @@ bool FlutterWindow::ConfigureTray(bool enabled) {
 void FlutterWindow::ShowTrayMenu(HWND window) {
   const HMENU menu = CreatePopupMenu();
   if (!menu) return;
-  AppendMenuW(menu, MF_STRING, kOpen, L"打开 NexDesk");
-  AppendMenuW(menu, MF_STRING, kExit, L"退出 NexDesk");
+  AppendMenuW(menu, MF_STRING, kOpen, L"打开邻窗 Twinsill");
+  AppendMenuW(menu, MF_STRING, kExit, L"退出邻窗 Twinsill");
   POINT point{};
   GetCursorPos(&point);
   SetForegroundWindow(window);
@@ -363,9 +465,26 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
     if (!ConfigureTray(true)) ShowWindow(hwnd, SW_RESTORE);
     return 0;
   }
+  if (message == PreviewTexture::WM_APP_FRAME_READY && preview_texture_) {
+    preview_texture_->OnFrameReady(static_cast<uint64_t>(wparam), lparam);
+    return 0;
+  }
   if (message == WM_TIMER && preview_texture_ &&
       preview_texture_->OnTimer(wparam)) {
     return 0;
+  }
+  if (message == WM_DROPFILES) {
+    if (preview_texture_) preview_texture_->OnFileDrop(wparam);
+    else DragFinish(reinterpret_cast<HDROP>(wparam));
+    return 0;
+  }
+  if (message == WM_SIZE && window_channel_ && wparam != SIZE_MINIMIZED) {
+    const bool maximized = IsZoomed(hwnd) != 0;
+    if (maximized_ != maximized) {
+      maximized_ = maximized;
+      window_channel_->InvokeMethod(
+          "maximizedChanged", std::make_unique<flutter::EncodableValue>(maximized));
+    }
   }
   // Give Flutter, including plugins, an opportunity to handle window messages.
   if (flutter_controller_) {

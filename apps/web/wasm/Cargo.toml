@@ -1,6 +1,6 @@
 [package]
 name = "nexdesk-browser-core"
-description = "NexDesk authentication and protocol encoding for the browser"
+description = "Twinsill authentication and protocol encoding for the browser"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -2,6 +2,10 @@ use std::{
     collections::BTreeMap,
     fmt::Write as _,
     io::{self, Read, Seek, SeekFrom, Write},
+    sync::{
+        Arc, Mutex, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use cap_fs_ext::{FollowSymlinks, OpenOptionsFollowExt};
@@ -166,17 +170,30 @@ impl Incoming {
     }
 
     pub fn commit(mut self, canceled: impl Fn() -> bool) -> Result<Option<String>, FileError> {
-        let mut file = self.file.take().ok_or(FileError::Io)?;
+        self.verify(&canceled)?;
+        self.publish(canceled)
+    }
+
+    fn verify(&mut self, canceled: &impl Fn() -> bool) -> Result<(), FileError> {
+        let file = self.file.as_mut().ok_or(FileError::Io)?;
         if self.offset != self.stamp.size
             || file.metadata()?.len() != self.offset
-            || hash(&mut file, self.offset, &canceled)? != self.stamp.sha256
+            || hash(file, self.offset, canceled)? != self.stamp.sha256
         {
             return Err(FileError::Changed);
         }
-        file.sync_all()?;
         if canceled() {
             return Err(FileError::Canceled);
         }
+        file.sync_all()?;
+        Ok(())
+    }
+
+    fn publish(mut self, canceled: impl Fn() -> bool) -> Result<Option<String>, FileError> {
+        if canceled() {
+            return Err(FileError::Canceled);
+        }
+        let file = self.file.take().ok_or(FileError::Io)?;
         let meta = file.metadata()?;
         let staged = self.parent.symlink_metadata(&self.temp)?;
         if !regular(&staged)
@@ -204,6 +221,13 @@ impl Incoming {
                     if self.conflict == Conflict::Skip {
                         return Ok(None);
                     }
+                }
+                Err(error)
+                    if error.kind() == io::ErrorKind::Unsupported
+                        || cfg!(windows) && matches!(error.raw_os_error(), Some(1 | 50)) =>
+                {
+                    // Replacing a name after checking it would race another writer.
+                    return Err(FileError::UnsupportedDestination);
                 }
                 Err(error) => return Err(error.into()),
             }
@@ -270,11 +294,55 @@ struct CreatedDirectory {
 pub struct TransferStore {
     reader: Option<Outgoing>,
     writer: Option<(Destination, Incoming)>,
+    committing: Option<(u64, Weak<AtomicBool>)>,
     committed: Option<(Destination, Option<String>)>,
     directories: BTreeMap<u64, CreatedDirectory>,
 }
 
 impl TransferStore {
+    pub fn install_reader(&mut self, reader: Outgoing) -> FileReply {
+        let stamp = reader.stamp().clone();
+        self.reader = Some(reader);
+        FileReply::Source { stamp }
+    }
+
+    /// Verify and flush an upload on a blocking worker without holding the
+    /// store lock. Cancellation and publication are ordered by the same lock.
+    pub fn commit_shared(
+        transfers: &Mutex<Self>,
+        id: u64,
+        cancellation: &Arc<AtomicBool>,
+        interrupted: impl Fn() -> bool,
+    ) -> Result<FileReply, FileError> {
+        let canceled = || cancellation.load(Ordering::Acquire) || interrupted();
+        let ticket = Arc::downgrade(cancellation);
+        let (target, mut writer) = {
+            let mut store = transfers.lock().map_err(|_| FileError::Io)?;
+            if canceled() {
+                return Err(FileError::Canceled);
+            }
+            if let Some(reply) = store.completed(id) {
+                return Ok(reply);
+            }
+            let pending = store.take_writer(id)?;
+            store.committing = Some((id, ticket.clone()));
+            pending
+        };
+
+        let verified = writer.verify(&canceled);
+        let mut store = transfers.lock().map_err(|_| FileError::Io)?;
+        if store
+            .committing
+            .take_if(|(active, token)| *active == id && token.ptr_eq(&ticket))
+            .is_none()
+        {
+            return Err(FileError::Canceled);
+        }
+        verified?;
+        let name = writer.publish(canceled)?;
+        Ok(store.record_commit(target, name))
+    }
+
     pub fn execute(
         &mut self,
         root: &Root,
@@ -297,9 +365,7 @@ impl TransferStore {
             },
             FileRequest::ReadOpen { path, expected } => {
                 let reader = Outgoing::open(root, &path, expected.as_ref(), canceled)?;
-                let stamp = reader.stamp().clone();
-                self.reader = Some(reader);
-                FileReply::Source { stamp }
+                self.install_reader(reader)
             }
             FileRequest::ReadBlock { offset } => {
                 let block = self
@@ -343,6 +409,11 @@ impl TransferStore {
                     .is_some_and(|(target, _)| target.id == id)
                 {
                     self.writer = None;
+                }
+                if let Some((_, token)) = self.committing.take_if(|(active, _)| *active == id)
+                    && let Some(cancellation) = token.upgrade()
+                {
+                    cancellation.store(true, Ordering::Release);
                 }
                 self.reader = None;
                 FileReply::Canceled
@@ -388,6 +459,14 @@ impl TransferStore {
             }
             return Ok(Opened::Complete { name: name.clone() });
         }
+        if let Some((_, token)) = &self.committing
+            && token
+                .upgrade()
+                .is_some_and(|cancellation| !cancellation.load(Ordering::Acquire))
+        {
+            return Err(FileError::Limit);
+        }
+        self.committing = None;
         if let Some((target, writer)) = &self.writer {
             if target != &request {
                 return Err(FileError::Changed);
@@ -409,11 +488,20 @@ impl TransferStore {
     }
 
     fn commit(&mut self, id: u64, canceled: impl Fn() -> bool) -> Result<FileReply, FileError> {
-        if let Some((target, name)) = &self.committed
-            && target.id == id
-        {
-            return Ok(FileReply::Complete { name: name.clone() });
+        if let Some(reply) = self.completed(id) {
+            return Ok(reply);
         }
+        let (target, writer) = self.take_writer(id)?;
+        let name = writer.commit(canceled)?;
+        Ok(self.record_commit(target, name))
+    }
+
+    fn completed(&self, id: u64) -> Option<FileReply> {
+        let (target, name) = self.committed.as_ref()?;
+        (target.id == id).then(|| FileReply::Complete { name: name.clone() })
+    }
+
+    fn take_writer(&mut self, id: u64) -> Result<(Destination, Incoming), FileError> {
         if self
             .writer
             .as_ref()
@@ -421,9 +509,11 @@ impl TransferStore {
         {
             return Err(FileError::Invalid);
         }
-        let (target, writer) = self.writer.take().ok_or(FileError::Invalid)?;
-        let name = writer.commit(canceled)?;
+        self.writer.take().ok_or(FileError::Invalid)
+    }
+
+    fn record_commit(&mut self, target: Destination, name: Option<String>) -> FileReply {
         self.committed = Some((target, name.clone()));
-        Ok(FileReply::Complete { name })
+        FileReply::Complete { name }
     }
 }

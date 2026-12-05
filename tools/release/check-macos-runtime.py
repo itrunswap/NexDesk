@@ -66,9 +66,11 @@ def check(app):
     library = ctypes.CDLL(str(binaries / "libnexdesk_ffi.dylib"))
     library.nexdesk_abi_version.restype = ctypes.c_uint32
     if library.nexdesk_abi_version() != 1:
-        raise ValueError("unexpected NexDesk native ABI")
+        raise ValueError("unexpected native ABI")
     print("Native library ABI: ready", flush=True)
-    agent = binaries / "nexdesk-agent"
+    agent = binaries / "twinsill-agent"
+    if not agent.is_file():
+        agent = binaries / "nexdesk-agent"
     with tempfile.TemporaryDirectory(prefix="nexdesk-macos-check-") as profile:
         env = {
             **os.environ,
@@ -89,10 +91,10 @@ def check(app):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("app", type=Path, help="path to NexDesk.app")
+    parser.add_argument("app", type=Path, help="path to the packaged desktop app")
     args = parser.parse_args()
     try:
         check(args.app.resolve(strict=True))
     except (OSError, ValueError) as error:
-        print(f"NexDesk bundle check: {error}", file=sys.stderr)
+        print(f"Twinsill bundle check: {error}", file=sys.stderr)
         raise SystemExit(1) from None

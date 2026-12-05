@@ -25,7 +25,7 @@ class Win32Window {
         : width(width), height(height) {}
   };
 
-  Win32Window();
+  explicit Win32Window(bool custom_frame = false);
   virtual ~Win32Window();
 
   // Creates a win32 window with |title| that is positioned and sized using
@@ -35,6 +35,9 @@ class Win32Window {
   // as appropriate for the default monitor. The window is invisible until
   // |Show| is called. Returns true if the window was created successfully.
   bool Create(const std::wstring& title, const Point& origin, const Size& size);
+
+  // Creates a window at bounds that have already been converted to screen pixels.
+  bool CreateAtPixelBounds(const std::wstring& title, const RECT& bounds);
 
   // Show the current window. Returns true if the window was successfully shown.
   bool Show();
@@ -90,6 +93,7 @@ class Win32Window {
   // Update the window frame's theme to match the system theme.
   static void UpdateTheme(HWND const window);
 
+  const bool custom_frame_;
   bool quit_on_close_ = false;
 
   // window handle for top level window.

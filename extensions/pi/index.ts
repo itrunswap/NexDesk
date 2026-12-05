@@ -105,8 +105,9 @@ function chord(key: string): number[] {
 
 function launch(origin: string, device: string, control: boolean): Bridge {
   const executable =
+    process.env.TWINSILL_CLI ??
     process.env.NEXDESK_CLI ??
-    (process.platform === "win32" ? "nexdesk-cli.exe" : "nexdesk-cli");
+    (process.platform === "win32" ? "twinsill-cli.exe" : "twinsill-cli");
   const args = ["bridge", origin, device];
   if (control) args.push("--control");
   const env = Object.fromEntries(
@@ -179,7 +180,7 @@ class DesktopComponent {
       }
     });
     child.on("error", () =>
-      this.finish("无法启动 NexDesk CLI。请检查本地可执行文件路径。"),
+      this.finish("无法启动 Twinsill CLI。请检查本地可执行文件路径。"),
     );
     child.on("exit", (code: number | null) =>
       this.finish(code === 0 ? "会话已结束。" : "会话建立失败或网络中断。"),
@@ -187,9 +188,15 @@ class DesktopComponent {
     this.tui.requestRender();
   }
 
-  private send(message: object) {
+  private send(message: { kind: string; [key: string]: unknown }) {
     const input = this.child?.stdin;
-    if (input?.writable && input.writableLength < 8192)
+    const barrier =
+      message.kind === "release" ||
+      message.kind === "close" ||
+      (message.kind === "pointer" && message.down === false && message.button !== 0);
+    // Node drains accepted writes in order, including the barriers queued
+    // before end(). Dropping either barrier can leave remote keys held down.
+    if (input?.writable && (barrier || input.writableLength < 8192))
       input.write(JSON.stringify(message) + "\n");
   }
 
@@ -280,7 +287,7 @@ class DesktopComponent {
           : this.mode === "remote"
             ? "Ctrl+G 本地命令 · Ctrl+Q 退出"
             : this.fingerprint;
-    return [`NexDesk · ${this.device}`, this.status, ...image, footer].map(
+    return [`Twinsill · ${this.device}`, this.status, ...image, footer].map(
       (line) => truncateToWidth(line, width),
     );
   }
@@ -389,15 +396,15 @@ class DesktopComponent {
   }
 }
 
-export default function nexdesk(pi: ExtensionAPI) {
+export default function twinsill(pi: ExtensionAPI) {
   let active: DesktopComponent | undefined;
   const dispose = () => {
     active?.dispose();
     active = undefined;
   };
   pi.on("session_shutdown", () => active?.finish("会话已关闭。"));
-  pi.registerCommand("nexdesk", {
-    description: "通过本地 NexDesk CLI 查看和控制远程桌面",
+  const connect: Parameters<ExtensionAPI["registerCommand"]>[1] = {
+    description: "通过本地 Twinsill CLI 查看和控制远程桌面",
     handler: async (_args, ctx) => {
       if (!ctx.hasUI || ctx.mode !== "tui" || active) return;
       const origin = await ctx.ui.input(
@@ -427,5 +434,7 @@ export default function nexdesk(pi: ExtensionAPI) {
         dispose();
       }
     },
-  });
+  };
+  pi.registerCommand("twinsill", connect);
+  pi.registerCommand("nexdesk", connect);
 }

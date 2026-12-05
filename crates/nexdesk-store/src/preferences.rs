@@ -52,6 +52,7 @@ impl Default for DesktopPermissions {
             request_control: true,
             request_capabilities: Capabilities::AUDIO
                 .with(Capabilities::CLIPBOARD)
+                .with(Capabilities::DISPLAY)
                 .with(Capabilities::TEXT),
             device_authorization: false,
             allow_control: true,
@@ -66,6 +67,10 @@ pub struct DesktopPreferences {
     pub use_self_hosted: bool,
     pub directory: String,
     pub lan_allowed: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub lan_discovery_disabled: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub id_receive_disabled: bool,
     pub force_relay: bool,
     pub address: String,
     pub port: u16,
@@ -95,6 +100,8 @@ impl Default for DesktopPreferences {
             use_self_hosted: false,
             directory: String::new(),
             lan_allowed: true,
+            lan_discovery_disabled: false,
+            id_receive_disabled: false,
             force_relay: false,
             address: String::new(),
             port: DEFAULT_LAN_PORT,
@@ -113,6 +120,9 @@ impl Default for DesktopPreferences {
 
 impl DesktopPreferences {
     pub fn validated(mut self) -> Result<Self, StoreError> {
+        if self.approval_policy == ApprovalPolicy::TrustedOnly {
+            self.allow_shell = false;
+        }
         if !self.directory.trim().is_empty() {
             self.directory = self
                 .directory
@@ -183,6 +193,15 @@ fn valid_path(path: &str) -> bool {
 
 impl Store {
     pub fn desktop_preferences(&self) -> Result<DesktopPreferences, StoreError> {
+        // All helpers use this connection. Their reads therefore share the
+        // snapshot established by the first SELECT in the transaction.
+        let snapshot = Transaction::new_unchecked(&self.db, TransactionBehavior::Deferred)?;
+        let settings = self.read_desktop_preferences()?;
+        snapshot.commit()?;
+        Ok(settings)
+    }
+
+    fn read_desktop_preferences(&self) -> Result<DesktopPreferences, StoreError> {
         let settings = self
             .db
             .query_row(
@@ -195,6 +214,7 @@ impl Store {
                         use_self_hosted: row.get(0)?,
                         directory: row.get(1)?,
                         lan_allowed: row.get(2)?,
+                        lan_discovery_disabled: false,
                         address: row.get(3)?,
                         port: row.get(4)?,
                         source: row.get(5)?,
@@ -205,6 +225,7 @@ impl Store {
                         fps: row.get(10)?,
                         approval_policy: ApprovalPolicy::Manual,
                         force_relay: false,
+                        id_receive_disabled: false,
                         video: DesktopVideoPreferences::default(),
                         permissions: DesktopPermissions::default(),
                     })
@@ -215,6 +236,24 @@ impl Store {
             settings.approval_policy = self.approval_policy()?;
             settings.permissions = self.desktop_permissions()?;
             settings.video = self.desktop_video_preferences()?;
+            settings.lan_discovery_disabled = !self
+                .db
+                .query_row(
+                    "SELECT enabled FROM desktop_lan_discovery WHERE id=1",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(true);
+            settings.id_receive_disabled = !self
+                .db
+                .query_row(
+                    "SELECT enabled FROM desktop_id_receiver WHERE id=1",
+                    [],
+                    |row| row.get::<_, bool>(0),
+                )
+                .optional()?
+                .unwrap_or(true);
             settings.force_relay = self
                 .db
                 .query_row(
@@ -337,6 +376,16 @@ impl Store {
             [settings.force_relay],
         )?;
         transaction.execute(
+            "INSERT INTO desktop_id_receiver VALUES (1,?1)
+             ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled",
+            [!settings.id_receive_disabled],
+        )?;
+        transaction.execute(
+            "INSERT INTO desktop_lan_discovery VALUES (1,?1)
+             ON CONFLICT(id) DO UPDATE SET enabled=excluded.enabled",
+            [!settings.lan_discovery_disabled],
+        )?;
+        transaction.execute(
             "INSERT INTO desktop_video (id,resolution,max_mbps,codec,software)
              VALUES (1,?1,?2,?3,?4)
              ON CONFLICT(id) DO UPDATE SET resolution=excluded.resolution,
@@ -404,6 +453,47 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn new_desktop_requests_display_but_preserves_saved_permission_masks() -> Result<(), StoreError>
+    {
+        let store = Store::open_at(Path::new(":memory:"))?;
+        let mut settings = store.desktop_preferences()?;
+        assert_eq!(settings.permissions.request_capabilities.bits(), 51);
+        assert_eq!(settings.permissions.allowed_capabilities.bits(), 63);
+        settings.permissions.request_capabilities = Capabilities::from_bits(35).unwrap();
+        store.save_desktop_preferences(settings)?;
+        assert_eq!(
+            store
+                .desktop_preferences()?
+                .permissions
+                .request_capabilities
+                .bits(),
+            35
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_can_be_disabled_without_disabling_the_lan_listener() -> Result<(), StoreError> {
+        let store = Store::open_at(Path::new(":memory:"))?;
+        assert!(!store.desktop_preferences()?.lan_discovery_disabled);
+        store.save_desktop_preferences(DesktopPreferences {
+            lan_discovery_disabled: true,
+            ..DesktopPreferences::default()
+        })?;
+        let settings = store.desktop_preferences()?;
+        assert!(settings.lan_discovery_disabled);
+        assert!(settings.lan_allowed);
+        store.save_desktop_preferences(DesktopPreferences {
+            lan_allowed: false,
+            lan_discovery_disabled: false,
+            ..settings
+        })?;
+        assert!(!store.desktop_preferences()?.lan_discovery_disabled);
+        assert!(!store.desktop_preferences()?.lan_allowed);
+        Ok(())
+    }
 
     #[test]
     fn approval_policy_preserves_legacy_values_and_persists_password_mode() -> Result<(), StoreError>
@@ -509,6 +599,23 @@ mod tests {
             .db
             .execute("UPDATE trusted_controller SET expires_at=unixepoch()", [])?;
         assert!(store.controller_grant(scope, &identity)?.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn trusted_only_clears_shell_on_save_and_when_reading_older_settings() -> Result<(), StoreError>
+    {
+        let store = Store::open_at(Path::new(":memory:"))?;
+        let settings = DesktopPreferences {
+            allow_shell: true,
+            approval_policy: ApprovalPolicy::TrustedOnly,
+            ..DesktopPreferences::default()
+        };
+        assert!(!store.save_desktop_preferences(settings)?.allow_shell);
+        store
+            .db
+            .execute("UPDATE desktop_preferences SET allow_shell=1", [])?;
+        assert!(!store.desktop_preferences()?.allow_shell);
         Ok(())
     }
 

@@ -19,9 +19,9 @@ def platform(binary):
         if len(header) == 64 and header[:2] == b"MZ":
             file.seek(struct.unpack_from("<I", header, 60)[0])
             if file.read(6) == b"PE\0\0\x64\x86":
-                return "Windows", "x86_64-pc-windows-msvc", "nexdesk-signaling.exe", ".zip"
+                return "Windows", "x86_64-pc-windows-msvc", "twinsill-signaling.exe", ".zip"
         if header[:6] == b"\x7fELF\x02\x01" and header[18:20] == b"\x3e\x00":
-            return "Linux", "x86_64-unknown-linux-gnu", "bin/nexdesk-signaling", ".tar.gz"
+            return "Linux", "x86_64-unknown-linux-gnu", "bin/twinsill-signaling", ".tar.gz"
     raise ValueError("expected a Windows x64 or Linux x64 directory executable")
 
 
@@ -49,7 +49,7 @@ def package(binary):
         if path.is_file():
             files[f"web/{path.relative_to(web).as_posix()}"] = path
 
-    output = ROOT / f"target/release-{version[1]}/NexDesk-{version[1]}-SelfHost-{os_name}-x64{suffix}"
+    output = ROOT / f"target/release-{version[1]}/Twinsill-{version[1]}-SelfHost-{os_name}-x64{suffix}"
     if output.exists():
         raise FileExistsError(output)
     output.parent.mkdir(parents=True, exist_ok=True)
@@ -88,7 +88,7 @@ def package(binary):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, help="built nexdesk-signaling executable")
+    parser.add_argument("binary", type=Path, help="built twinsill-signaling executable")
     args = parser.parse_args()
     try:
         print(package(args.binary.resolve()))

@@ -4,7 +4,9 @@
 use nexdesk_session::{
     control::{Action, ControlMessage},
     envelope,
-    pairing::{AccessCode, ClientPairing, LoginChallenge, SignalKey},
+    pairing::{
+        AccessCode, ClientConfirmation, ClientPairing, LoginChallenge, PairingScope, SignalKey,
+    },
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -14,6 +16,7 @@ use wasm_bindgen::prelude::*;
 pub struct BrowserPairing {
     client: Option<ClientPairing>,
     request: String,
+    authenticated: Option<ClientConfirmation>,
     answer: Option<SignalKey>,
 }
 
@@ -22,10 +25,12 @@ impl BrowserPairing {
     #[wasm_bindgen(constructor)]
     pub fn new(code: &[u8]) -> Result<Self, JsValue> {
         let code = AccessCode::parse(code).map_err(error)?;
-        let (client, request) = ClientPairing::start(code).map_err(error)?;
+        let (client, request) =
+            ClientPairing::start_in(code, PairingScope::Directory).map_err(error)?;
         Ok(Self {
             client: Some(client),
             request: serde_json::to_string(&request).map_err(error)?,
+            authenticated: None,
             answer: None,
         })
     }
@@ -34,7 +39,7 @@ impl BrowserPairing {
         self.request.clone()
     }
 
-    pub fn confirm(&mut self, challenge: &str, pin: &str, offer: &str) -> Result<String, JsValue> {
+    pub fn authenticate(&mut self, challenge: &str, pin: &str) -> Result<String, JsValue> {
         let challenge: LoginChallenge = serde_json::from_str(challenge).map_err(error)?;
         let pin = (!pin.is_empty())
             .then(|| pin.parse())
@@ -44,9 +49,27 @@ impl BrowserPairing {
             .client
             .take()
             .ok_or_else(|| error("pairing already used"))?;
-        let (message, answer, identity) = client.confirm(challenge, pin, offer).map_err(error)?;
+        let authorized = client.authenticate(challenge, pin).map_err(error)?;
+        let response = json!({
+            "proof": authorized.proof(),
+            "identity": authorized.identity.to_string(),
+        });
+        self.authenticated = Some(authorized);
+        Ok(response.to_string())
+    }
+
+    pub fn offer(&mut self, offer: &str, scoped: bool) -> Result<String, JsValue> {
+        let authenticated = self
+            .authenticated
+            .take()
+            .ok_or_else(|| error("no authenticated pairing"))?;
+        let (confirmation, answer) = authenticated.seal(offer).map_err(error)?;
         self.answer = Some(answer);
-        Ok(json!({"confirmation":message, "identity":identity.to_string()}).to_string())
+        if scoped {
+            serde_json::to_string(&confirmation.split().1).map_err(error)
+        } else {
+            serde_json::to_string(&confirmation).map_err(error)
+        }
     }
 
     pub fn answer(&mut self, sealed: &str) -> Result<String, JsValue> {

@@ -3,6 +3,11 @@ import 'dart:async';
 import 'package:flutter/material.dart';
 
 import '../connection/desktop_settings.dart';
+import '../connection/device_id.dart';
+import '../connection/session_permissions.dart';
+import '../settings/workspace_preferences.dart';
+import '../ui/components/nd_components.dart';
+import '../ui/theme/nd_theme.dart';
 import 'connection_password.dart';
 import 'native_desktop.dart';
 import 'session_status.dart';
@@ -18,6 +23,8 @@ class ConnectDialog extends StatefulWidget {
     required this.label,
     required this.password,
     required this.settings,
+    this.preferences = const WorkspacePreferences(),
+    this.permissions,
   });
 
   final NativeDesktop native;
@@ -26,6 +33,8 @@ class ConnectDialog extends StatefulWidget {
   final String? origin;
   final ConnectionPassword password;
   final DesktopSettings settings;
+  final WorkspacePreferences preferences;
+  final DesktopPermissions? permissions;
 
   @override
   State<ConnectDialog> createState() => _ConnectDialogState();
@@ -64,18 +73,15 @@ class _ConnectDialogState extends State<ConnectDialog> {
       _error = null;
       _retryPassword = false;
     });
-    _timer = Timer.periodic(
-      const Duration(milliseconds: 100),
-      (_) => _check(password.remember),
-    );
+    _timer = Timer.periodic(const Duration(milliseconds: 100), (_) => _check());
   }
 
-  void _check(bool remembered) {
+  void _check() {
     final frame = widget.native.preview.inspect(_viewer);
     final status = frame.status;
     final issue = sessionError(status, byId: widget.origin != null);
     if (issue != null) {
-      _fail(issue, retryPassword: status == 4 || status == 14);
+      _fail(issue, retryPassword: status == 4 || status == 14 || status == 21);
       return;
     }
     if (_status != status) {
@@ -87,38 +93,61 @@ class _ConnectDialogState extends State<ConnectDialog> {
       });
     }
     if (status == 2 && frame.width > 0 && frame.height > 0) {
-      unawaited(_openWindow(remembered));
+      final remembered = widget.native.inspect(_viewer).savedCredentials;
+      unawaited(_finish(remembered ?? widget.password.stored));
     }
   }
 
-  Future<void> _openWindow(bool remembered) async {
+  Future<void> _finish(bool remembered) async {
     _timer?.cancel();
     final id = _viewer;
     setState(() => _opening = true);
+    final identity = widget.native.inspect(id).identity;
+    var preset = const SavedSessionPreset();
+    if (widget.preferences.rememberPresets) {
+      try {
+        preset = await SavedSessionPreset.load(
+          widget.native,
+          widget.origin,
+          identity,
+        );
+      } on StateError {
+        // A saved layout is optional, so a storage failure leaves the connection usable.
+      }
+      if (!mounted) return;
+    }
     final launch = SessionWindowLaunch(
       viewer: id,
+      displayName: widget.label,
       address: widget.address,
       port: widget.port,
       origin: widget.origin,
       saved: remembered,
       settings: widget.settings,
+      preferences: widget.preferences,
+      permissions: widget.permissions,
+      identity: identity,
+      preset: preset,
     );
-    final target = widget.label == launch.label
-        ? launch.label
-        : '${widget.label} · ${launch.label}';
-    final opened = await SessionWindow.open(launch, 'NexDesk · $target');
-    if (!mounted) return;
-    if (opened) {
-      // The session window is now responsible for releasing this viewer.
-      _viewer = 0;
-      final route = ModalRoute.of<int>(context)!;
-      if (route.isCurrent) {
-        Navigator.of(context).pop(id);
-      } else {
-        Navigator.of(context).removeRoute(route, id);
+    if (widget.native.preview.inspect(id).status != 2) {
+      _opening = false;
+      _check();
+      if (_viewer == id) {
+        setState(() {});
+        _timer = Timer.periodic(
+          const Duration(milliseconds: 100),
+          (_) => _check(),
+        );
       }
+      return;
+    }
+    // Transfer the live viewer to the caller before this route is disposed.
+    _viewer = 0;
+    final route = ModalRoute.of<SessionWindowLaunch>(context)!;
+    if (route.isCurrent) {
+      Navigator.of(context).pop(launch);
     } else {
-      _fail('无法打开独立的远程桌面窗口。请关闭此提示后重试。');
+      Navigator.of(context).removeRoute(route, launch);
     }
   }
 
@@ -145,7 +174,8 @@ class _ConnectDialogState extends State<ConnectDialog> {
       target: widget.label,
       saved: false,
       offersCollaboration: widget.native.collaboration != null,
-      permissions: widget.settings.permissions,
+      permissions: widget.permissions ?? widget.settings.permissions,
+      allowRemember: widget.preferences.savePasswords,
     );
     if (mounted && password != null) _start(password);
   }
@@ -159,47 +189,58 @@ class _ConnectDialogState extends State<ConnectDialog> {
   @override
   Widget build(BuildContext context) => PopScope(
     canPop: !_opening,
-    child: AlertDialog(
-      title: Text(_error == null ? '正在连接' : '连接失败'),
-      scrollable: true,
-      content: SizedBox(
-        width: 336,
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            Text(widget.label, style: Theme.of(context).textTheme.labelLarge),
-            const SizedBox(height: 10),
-            Semantics(
-              liveRegion: true,
-              child: Text(_error ?? sessionProgress(_status)),
-            ),
-            if (_error == null && _status != 12) ...[
-              const SizedBox(height: 14),
-              const LinearProgressIndicator(),
-            ],
-            if (_fingerprint case final fingerprint? when _error == null) ...[
-              const SizedBox(height: 12),
-              const Text('请与被控电脑核对以下指纹。'),
-              const SizedBox(height: 6),
-              SelectableText(fingerprint),
-            ],
-          ],
-        ),
-      ),
+    child: NdModal(
+      title: _error == null ? '正在连接' : '连接失败',
+      width: 376,
+      closable: false,
       actions: [
-        TextButton(
+        NdButton(
+          variant: NdButtonVariant.ghost,
           onPressed: _opening ? null : () => Navigator.of(context).pop(),
           child: Text(_error == null ? '取消' : '关闭'),
         ),
         if (_retryPassword)
-          FilledButton(onPressed: _enterPassword, child: const Text('重新输入密码')),
+          NdButton(
+            variant: NdButtonVariant.primary,
+            onPressed: _enterPassword,
+            child: const Text('重新输入密码'),
+          ),
         if (_error == null && _fingerprint != null)
-          FilledButton(
+          NdButton(
+            variant: NdButtonVariant.primary,
             onPressed: () => widget.native.trust(_viewer),
             child: const Text('指纹一致，继续连接'),
           ),
       ],
+      child: SizedBox(
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Text(
+              formatDeviceId(widget.label),
+              style: NdTextStyle.label.merge(NdTextStyle.tnum),
+            ),
+            const SizedBox(height: NdSpace.sm),
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                _error ?? (_opening ? '正在加入屏幕墙…' : sessionProgress(_status)),
+              ),
+            ),
+            if (_error == null && _status != 12) ...[
+              const SizedBox(height: NdSpace.md),
+              const NdProgress(),
+            ],
+            if (_fingerprint case final fingerprint? when _error == null) ...[
+              const SizedBox(height: NdSpace.md),
+              const Text('请与被控电脑核对以下指纹。'),
+              const SizedBox(height: NdSpace.sm),
+              SelectableText(fingerprint, style: NdTextStyle.mono),
+            ],
+          ],
+        ),
+      ),
     ),
   );
 }

@@ -5,6 +5,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../lan/host_controller.dart';
+import '../ui/components/nd_components.dart';
+import '../ui/theme/nd_theme.dart';
 import 'desktop_version.dart';
 import 'settings_section.dart';
 
@@ -69,7 +71,7 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
       final version = await loadDesktopVersion();
       if (!mounted) return;
       final report = const JsonEncoder.withIndent('  ').convert({
-        'app': 'NexDesk',
+        'app': 'Twinsill',
         'release': ?version,
         'platform': Platform.operatingSystem,
         'directory_protocol': 1,
@@ -79,18 +81,20 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
         'directory': widget.host.directoryStatus ?? 'unconfigured',
         'session_events': events,
       });
-      await showDialog<void>(
-        context: context,
-        builder: (dialog) => AlertDialog(
-          title: const Text('本机诊断'),
-          scrollable: true,
-          content: SizedBox(width: 450, child: SelectableText(report)),
+      await NdModal.show<void>(
+        context,
+        builder: (dialog) => NdModal(
+          title: '本机诊断',
+          width: 480,
+          closable: false,
           actions: [
-            TextButton(
+            NdButton(
+              variant: NdButtonVariant.ghost,
               onPressed: () => Navigator.pop(dialog),
               child: const Text('关闭'),
             ),
-            FilledButton(
+            NdButton(
+              variant: NdButtonVariant.primary,
               onPressed: () async {
                 await Clipboard.setData(ClipboardData(text: report));
                 if (dialog.mounted) Navigator.pop(dialog);
@@ -98,6 +102,7 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
               child: const Text('复制诊断'),
             ),
           ],
+          child: SelectableText(report, style: NdTextStyle.mono),
         ),
       );
     } on StateError {
@@ -106,21 +111,23 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
   }
 
   Future<void> _clearHistory() async {
-    final clear = await showDialog<bool>(
-      context: context,
-      builder: (dialog) => AlertDialog(
-        title: const Text('清除本机会话记录？'),
-        content: const Text('这会删除诊断中的连接和断开记录。'),
+    final clear = await NdModal.show<bool>(
+      context,
+      builder: (dialog) => NdModal(
+        title: '清除本机会话记录？',
         actions: [
-          TextButton(
+          NdButton(
+            variant: NdButtonVariant.ghost,
             onPressed: () => Navigator.pop(dialog, false),
             child: const Text('取消'),
           ),
-          FilledButton(
+          NdButton(
+            variant: NdButtonVariant.danger,
             onPressed: () => Navigator.pop(dialog, true),
             child: const Text('清除记录'),
           ),
         ],
+        child: const Text('这会删除诊断中的连接和断开记录。'),
       ),
     );
     if (!mounted || clear != true) return;
@@ -129,8 +136,7 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
       await widget.host.native.local({'operation': 'clear_session_history'});
       if (mounted) {
         setState(() => _error = null);
-        ScaffoldMessenger.of(context)
-            .showSnackBar(const SnackBar(content: Text('已清除本机会话记录。')));
+        NdToastOverlay.show(context, '已清除本机会话记录。', tone: NdBadgeTone.green);
       }
     } on StateError {
       if (mounted) setState(() => _error = '无法清除本机会话记录。');
@@ -140,54 +146,55 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
   }
 
   @override
-  Widget build(BuildContext context) => ListView(
-    key: const PageStorageKey('maintenance'),
-    padding: const EdgeInsets.fromLTRB(18, 16, 18, 0),
+  Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
       SettingsSection(
         title: '启动与后台',
         children: [
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            dense: true,
-            title: const Text('登录系统后启动 NexDesk'),
+          NdSwitch(
+            label: '登录系统后启动邻窗 Twinsill',
+            showLabel: true,
             value: _status['startupEnabled'] == true,
             onChanged: _status['startupSupported'] == true && !_working
                 ? (enabled) => _change('setStartup', enabled)
                 : null,
           ),
           const Divider(height: 1),
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            dense: true,
-            title: const Text('关闭窗口后保留在系统托盘'),
-            subtitle: const Text('可在托盘重新打开窗口或退出应用。'),
+          NdSwitch(
+            label: '关闭窗口后保留在系统托盘',
+            showLabel: true,
             value: _status['trayEnabled'] == true,
             onChanged: _status['traySupported'] == true && !_working
                 ? (enabled) => _change('setTray', enabled)
                 : null,
           ),
-          const SizedBox(height: 6),
+          Text(
+            '可在托盘重新打开窗口或退出应用。',
+            style: NdTextStyle.caption.copyWith(
+              color: context.nd.textSecondary,
+            ),
+          ),
           Text('启动与托盘设置修改后立即生效。', style: Theme.of(context).textTheme.bodySmall),
         ],
       ),
       SettingsSection(
         title: '诊断',
         children: [
-          ListTile(
-            dense: true,
-            contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.monitor_heart_outlined),
-            title: const Text('查看和复制诊断'),
-            onTap: _working ? null : _diagnostics,
+          NdButton(
+            variant: NdButtonVariant.ghost,
+            expand: true,
+            icon: Icons.monitor_heart_outlined,
+            onPressed: _working ? null : _diagnostics,
+            child: const Text('查看和复制诊断'),
           ),
           const Divider(height: 1),
-          ListTile(
-            dense: true,
-            contentPadding: EdgeInsets.zero,
-            leading: const Icon(Icons.delete_outline),
-            title: const Text('清除本机会话记录'),
-            onTap: _working ? null : _clearHistory,
+          NdButton(
+            variant: NdButtonVariant.danger,
+            expand: true,
+            icon: Icons.delete_outline,
+            onPressed: _working ? null : _clearHistory,
+            child: const Text('清除本机会话记录'),
           ),
           if (_error case final error?)
             Semantics(liveRegion: true, child: Text(error)),
@@ -196,11 +203,9 @@ class _DesktopMaintenanceState extends State<DesktopMaintenance> {
       if (widget.host.hasDeferredSettings)
         Align(
           alignment: Alignment.centerLeft,
-          child: TextButton(
-            onPressed: () {
-              widget.host.cancelDeferredSettings();
-              Navigator.pop(context);
-            },
+          child: NdButton(
+            variant: NdButtonVariant.ghost,
+            onPressed: widget.host.cancelDeferredSettings,
             child: const Text('取消待生效的设置'),
           ),
         ),
@@ -224,21 +229,23 @@ class _TrustedDevicesDialogState extends State<TrustedDevicesDialog> {
   bool _working = false;
 
   Future<void> _revoke(String scope, String identity) async {
-    final confirmed = await showDialog<bool>(
-      context: context,
-      builder: (dialog) => AlertDialog(
-        title: const Text('撤销设备授权？'),
-        content: const Text('设备的免确认授权将失效，此连接模式中的接收会话将结束。'),
+    final confirmed = await NdModal.show<bool>(
+      context,
+      builder: (dialog) => NdModal(
+        title: '撤销设备授权？',
         actions: [
-          TextButton(
+          NdButton(
+            variant: NdButtonVariant.ghost,
             onPressed: () => Navigator.pop(dialog),
             child: const Text('取消'),
           ),
-          FilledButton(
+          NdButton(
+            variant: NdButtonVariant.danger,
             onPressed: () => Navigator.pop(dialog, true),
             child: const Text('撤销授权'),
           ),
         ],
+        child: const Text('设备的免确认授权将失效，此连接模式中的接收会话将结束。'),
       ),
     );
     if (!mounted || confirmed != true) return;
@@ -253,48 +260,51 @@ class _TrustedDevicesDialogState extends State<TrustedDevicesDialog> {
   }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: const Text('已授权设备'),
-    scrollable: true,
-    content: SizedBox(
-      width: 490,
-      child: FutureBuilder(
-        future: _devices,
-        builder: (context, snapshot) {
-          final devices = snapshot.data;
-          if (snapshot.hasError) return const Text('无法读取设备授权。');
-          if (devices == null) return const LinearProgressIndicator();
-          if (devices.isEmpty) return const Text('暂无已授权设备。');
-          return Column(
-            mainAxisSize: MainAxisSize.min,
-            children: [
-              for (final device in devices)
-                ListTile(
-                  contentPadding: EdgeInsets.zero,
-                  title: Text((device['identity'] as String).substring(0, 12)),
-                  subtitle: Text(_description(device)),
-                  trailing: TextButton(
-                    onPressed: _working
-                        ? null
-                        : () => _revoke(
-                            device['scope'] as String,
-                            device['identity'] as String,
-                          ),
-                    child: const Text('撤销'),
-                  ),
-                ),
-              if (_error case final error?) Text(error),
-            ],
-          );
-        },
-      ),
-    ),
+  Widget build(BuildContext context) => NdModal(
+    title: '已授权设备',
+    width: 520,
+    closable: false,
     actions: [
-      TextButton(
+      NdButton(
+        variant: NdButtonVariant.ghost,
         onPressed: () => Navigator.pop(context),
         child: const Text('关闭'),
       ),
     ],
+    child: FutureBuilder(
+      future: _devices,
+      builder: (context, snapshot) {
+        final devices = snapshot.data;
+        if (snapshot.hasError) return const Text('无法读取设备授权。');
+        if (devices == null) return const LinearProgressIndicator();
+        if (devices.isEmpty) return const Text('暂无已授权设备。');
+        return Column(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            for (final device in devices)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                title: Text(
+                  (device['identity'] as String).substring(0, 12),
+                  style: NdTextStyle.mono,
+                ),
+                subtitle: Text(_description(device), style: NdTextStyle.tnum),
+                trailing: NdButton(
+                  variant: NdButtonVariant.danger,
+                  onPressed: _working
+                      ? null
+                      : () => _revoke(
+                          device['scope'] as String,
+                          device['identity'] as String,
+                        ),
+                  child: const Text('撤销'),
+                ),
+              ),
+            if (_error case final error?) Text(error),
+          ],
+        );
+      },
+    ),
   );
 
   static String _description(Map<String, Object?> device) {

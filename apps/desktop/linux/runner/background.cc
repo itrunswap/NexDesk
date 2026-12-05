@@ -11,6 +11,16 @@
 #include <string>
 
 namespace {
+constexpr char kProductName[] = "邻窗 Twinsill";
+
+gchar* BrandIconPath() {
+  g_autofree gchar* executable = g_file_read_link("/proc/self/exe", nullptr);
+  if (!executable) return nullptr;
+  g_autofree gchar* directory = g_path_get_dirname(executable);
+  return g_build_filename(directory, "data", "flutter_assets", "assets",
+                          "twinsill.png", nullptr);
+}
+
 std::string StartupCommand() {
   g_autofree gchar* path = g_file_read_link("/proc/self/exe", nullptr);
   if (!path || !g_path_is_absolute(path) || strpbrk(path, "\r\n")) return {};
@@ -35,16 +45,26 @@ bool Startup(bool enabled, bool update) {
   if (command.empty()) return false;
   g_autoptr(GKeyFile) file = g_key_file_new();
   if (!update) {
-    if (!g_key_file_load_from_file(file, path, G_KEY_FILE_NONE, nullptr)) return false;
+    if (!g_key_file_load_from_file(file, path, G_KEY_FILE_KEEP_COMMENTS, nullptr)) return false;
     g_autofree gchar* existing = g_key_file_get_string(file, "Desktop Entry", "Exec", nullptr);
-    return existing && command == existing;
+    if (!existing) return false;
+    if (command == existing) return true;
+    constexpr char suffix[] = "twinsill_desktop\"";
+    if (command.size() < sizeof(suffix) - 1) return false;
+    const auto offset = command.size() - (sizeof(suffix) - 1);
+    if (command.compare(offset, std::string::npos, suffix) != 0 ||
+        command.substr(0, offset) + "nexdesk_desktop\"" != existing) return false;
+    // Update an in-place installation without replacing the user's desktop entry.
+    enabled = true;
   }
   if (!enabled) return RemoveFile(path);
   g_autofree gchar* directory = g_path_get_dirname(path);
   if (g_mkdir_with_parents(directory, 0700) != 0) return false;
   g_key_file_set_string(file, "Desktop Entry", "Type", "Application");
-  g_key_file_set_string(file, "Desktop Entry", "Name", "NexDesk");
+  g_key_file_set_string(file, "Desktop Entry", "Name", kProductName);
   g_key_file_set_string(file, "Desktop Entry", "Exec", command.c_str());
+  g_autofree gchar* icon = BrandIconPath();
+  if (icon) g_key_file_set_string(file, "Desktop Entry", "Icon", icon);
   return g_key_file_save_to_file(file, path, nullptr);
 }
 
@@ -62,12 +82,15 @@ G_GNUC_BEGIN_IGNORE_DEPRECATIONS
 class Background {
  public:
   Background(FlView* view, GtkWindow* window) : window_(window) {
+    g_autofree gchar* image = BrandIconPath();
+    if (image) gtk_window_set_icon_from_file(window_, image, nullptr);
     g_signal_connect(window_, "delete-event", G_CALLBACK(Close), this);
     g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
     channel_ = fl_method_channel_new(
         fl_engine_get_binary_messenger(fl_view_get_engine(view)),
         "dev.nexdesk/background", FL_METHOD_CODEC(codec));
     fl_method_channel_set_method_call_handler(channel_, Handle, this, nullptr);
+    Startup(false, false);
     if (TraySupported() && TrayPreference(false, false)) ConfigureTray(true);
   }
 
@@ -90,8 +113,11 @@ class Background {
 
   void ConfigureTray(bool enabled) {
     if (enabled && !icon_) {
-      icon_ = gtk_status_icon_new_from_icon_name("video-display");
-      gtk_status_icon_set_tooltip_text(icon_, "NexDesk");
+      g_autofree gchar* image = BrandIconPath();
+      icon_ = image && g_file_test(image, G_FILE_TEST_IS_REGULAR)
+                  ? gtk_status_icon_new_from_file(image)
+                  : gtk_status_icon_new_from_icon_name("video-display");
+      gtk_status_icon_set_tooltip_text(icon_, kProductName);
       g_signal_connect(icon_, "activate", G_CALLBACK(Activate), this);
       g_signal_connect(icon_, "popup-menu", G_CALLBACK(Popup), this);
       g_signal_connect(icon_, "notify::embedded", G_CALLBACK(Embedded), this);
@@ -123,8 +149,8 @@ class Background {
   static void Popup(GtkStatusIcon* icon, guint button, guint time, gpointer data) {
     auto* self = static_cast<Background*>(data);
     GtkWidget* menu = gtk_menu_new();
-    GtkWidget* open = gtk_menu_item_new_with_label("打开 NexDesk");
-    GtkWidget* exit = gtk_menu_item_new_with_label("退出 NexDesk");
+    GtkWidget* open = gtk_menu_item_new_with_label("打开邻窗 Twinsill");
+    GtkWidget* exit = gtk_menu_item_new_with_label("退出邻窗 Twinsill");
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), open);
     gtk_menu_shell_append(GTK_MENU_SHELL(menu), exit);
     g_signal_connect_swapped(open, "activate", G_CALLBACK(gtk_window_present), self->window_);

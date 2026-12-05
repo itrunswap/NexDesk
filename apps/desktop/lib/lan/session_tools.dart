@@ -4,476 +4,168 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../connection/video_quality.dart';
-import '../connection/video_quality_fields.dart';
+import '../session/session_display_controller.dart';
+import '../ui/components/nd_components.dart';
+import '../ui/theme/nd_theme.dart';
+import 'session_terminal.dart';
 import 'file_panel.dart';
+import 'media_diagnostics.dart';
 import 'native_collaboration.dart';
 import 'remote_surface.dart';
 
-class SessionTools extends StatefulWidget {
-  const SessionTools({
-    super.key,
-    required this.native,
-    required this.viewer,
-    required this.display,
-    required this.generation,
-    required this.frameWidth,
-    required this.frameHeight,
-    required this.canInput,
-    required this.hasControlGrant,
-    required this.release,
-    required this.onModePreview,
-    required this.scale,
-    this.defaultQuality = const VideoQuality(),
-    this.downloadRoot = '',
-  });
+/// Actions use the session owner's context so closing a cascade cannot cancel a dialog.
+class SessionToolActions {
+  const SessionToolActions(this.context, this.session);
+  final BuildContext context;
+  final SessionDisplayController session;
 
-  final NativeCollaboration native;
-  final int viewer;
-  final String display;
-  final int generation, frameWidth, frameHeight;
-  final bool canInput;
-  final bool hasControlGrant;
-  final VoidCallback release, onModePreview;
-  final VideoQuality defaultQuality;
-  final SurfaceScale scale;
-  final String downloadRoot;
-
-  @override
-  State<SessionTools> createState() => _SessionToolsState();
-}
-
-class _SessionToolsState extends State<SessionTools> {
-  Map<String, Object?> _state = const {};
-  Map<String, Object?>? _preview;
-  Timer? _timer;
-  DateTime? _expires;
-  String? _checked;
-  bool _modeBusy = false;
-  bool _remember = false;
-  int _previousVolume = 60;
-
-  int? get _grant => _map(_state['session'])['capabilities'] as int?;
-  int get _volume => _state['volume'] as int? ?? 0;
-  bool _can(CollaborationCapability value) => (_grant ?? 0) & value.bit != 0;
-
-  @override
-  void initState() {
-    super.initState();
-    _state = widget.native.inspect(widget.viewer);
-    _timer = Timer.periodic(const Duration(milliseconds: 400), (_) {
-      _refresh();
-    });
-  }
-
-  @override
-  void didUpdateWidget(SessionTools oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (oldWidget.display != widget.display) {
-      _checked = null;
-      _preview = null;
-    }
-  }
-
-  @override
-  void dispose() {
-    _timer?.cancel();
-    super.dispose();
-  }
-
-  void _refresh() {
-    setState(() {
-      _state = widget.native.inspect(widget.viewer);
-      if (_expires case final expiry? when DateTime.now().isAfter(expiry)) {
-        _preview = null;
-        _expires = null;
-      }
-    });
-    if (_can(CollaborationCapability.display) &&
-        widget.display.isNotEmpty &&
-        _checked != widget.display &&
-        !_modeBusy &&
-        _preview == null) {
-      _checked = widget.display;
-      unawaited(_remembered(widget.display));
-    }
-  }
-
-  Future<void> _remembered(String display) async {
+  Future<void> _run(
+    Future<void> Function(NativeCollaboration, int) work,
+  ) async {
+    final backend = session.collaboration;
+    if (backend == null || !session.displayAvailable) return;
+    session.release();
     try {
-      final response = await widget.native.remote(
-        widget.viewer,
-        'modes',
-        fields: {'display': display},
-      );
-      if (!mounted ||
-          widget.display != display ||
-          _modeBusy ||
-          _preview != null) {
+      await work(backend, session.viewer);
+    } on CollaborationIssue catch (error) {
+      _notice(error.message);
+    } on PlatformException {
+      _notice('系统无法完成此操作。');
+    }
+  }
+
+  void _notice(String message) {
+    if (context.mounted) {
+      NdToastOverlay.show(context, message);
+    }
+  }
+
+  bool get hasTerminal => sessionTerminalArguments(session) != null;
+
+  Future<void> terminal() async {
+    final arguments = sessionTerminalArguments(session);
+    if (arguments == null) return;
+    session.release();
+    await showSessionTerminal(context, arguments);
+  }
+
+  bool get hasFiles =>
+      session.allows(CollaborationCapability.fileRead) ||
+      session.allows(CollaborationCapability.fileWrite);
+  bool get canType =>
+      session.canControl &&
+      session.allows(CollaborationCapability.text) &&
+      session.preferences.enabled('unicode_input', defaultValue: true);
+
+  Future<void> clipboard({required bool send}) => _run((backend, viewer) async {
+    if (!session.allows(CollaborationCapability.clipboard)) return;
+    if (send) {
+      final data = await Clipboard.getData(Clipboard.kTextPlain);
+      if (!context.mounted ||
+          session.viewer != viewer ||
+          !session.allows(CollaborationCapability.clipboard)) {
         return;
       }
-      final remembered = _map(response['remembered']);
-      final current = _map(_map(response['ok'])['current']);
-      if (remembered.isNotEmpty && !_same(remembered, current)) {
-        await _apply(display, remembered, remember: true);
-      }
-    } on CollaborationIssue {
-      // A display may have disappeared while its saved mode was being checked.
+      await backend.remote(
+        viewer,
+        'clipboard_write',
+        fields: {'text': data?.text ?? ''},
+      );
+      _notice('文本已发送到被控端。');
+    } else {
+      final reply = await backend.remote(viewer, 'clipboard_read');
+      await Clipboard.setData(
+        ClipboardData(text: _map(reply['ok'])['text'] as String? ?? ''),
+      );
+      _notice('已复制被控端文本。');
     }
-  }
+  });
 
-  Future<void> _run(Future<void> Function() action) async {
-    try {
-      await action();
-      if (mounted) _refresh();
-    } on CollaborationIssue catch (error) {
-      if (mounted) _message(error.message);
-    } on PlatformException {
-      if (mounted) _message('系统无法访问剪贴板。');
-    }
-  }
-
-  void _message(String text) {
-    ScaffoldMessenger.of(context)
-      ..hideCurrentSnackBar()
-      ..showSnackBar(SnackBar(content: Text(text)));
-  }
-
-  Future<void> _quality() => _run(() async {
-    widget.release();
-    final active = _map(
-      _map(widget.native.inspect(widget.viewer)['session'])['quality'],
+  Future<void> text() => _run((backend, viewer) async {
+    if (!canType) return;
+    final generation = session.info.generation;
+    final value = await NdModal.show<String>(
+      context,
+      builder: (_) => const _CommittedText(),
     );
-    var draft = active.isEmpty
-        ? widget.defaultQuality
-        : VideoQuality.fromJson(active);
-    final selected = await showDialog<VideoQuality>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
-          title: const Text('画质与帧率'),
-          scrollable: true,
-          content: SizedBox(
-            width: 350,
-            child: VideoQualityFields(
-              value: draft,
-              onChanged: (value) => update(() => draft = value),
-            ),
-          ),
+    if (context.mounted &&
+        value != null &&
+        session.viewer == viewer &&
+        session.info.generation == generation &&
+        canType) {
+      await backend.remote(
+        viewer,
+        'text',
+        fields: {'generation': generation, 'text': value},
+      );
+    }
+  });
+
+  Future<void> audio() => _run((_, viewer) async {
+    if (!session.allows(CollaborationCapability.audio)) return;
+    var level = session.volume.toDouble();
+    final result = await NdModal.show<int>(
+      context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, update) => NdModal(
+          title: '远端音量',
           actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context),
-              child: const Text('取消'),
+            NdButton(
+              variant: NdButtonVariant.ghost,
+              onPressed: () => Navigator.pop(ctx, 0),
+              child: const Text('静音'),
             ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, draft),
+            NdButton(
+              variant: NdButtonVariant.accent,
+              onPressed: () => Navigator.pop(ctx, level.round()),
               child: const Text('应用'),
             ),
           ],
-        ),
-      ),
-    );
-    if (!mounted || selected == null) return;
-    final applied = await widget.native.setQuality(widget.viewer, selected);
-    if (!mounted) return;
-    _refresh();
-    if (!applied.matches(selected)) {
-      _message('被控端只应用了部分画质设置。');
-    }
-  });
-
-  Future<void> _chooseMode() => _run(() async {
-    if (_modeBusy || _preview != null) return;
-    final display = widget.display;
-    widget.release();
-    final response = await widget.native.remote(
-      widget.viewer,
-      'modes',
-      fields: {'display': display},
-    );
-    if (!mounted || widget.display != display) return;
-    final data = _map(response['ok']);
-    final current = _map(data['current']);
-    final modes = (data['choices'] as List? ?? []).map(_map).toList();
-    final selected = await showDialog<Map<String, Object?>>(
-      context: context,
-      builder: (context) => SimpleDialog(
-        title: Text('分辨率 · ${_modeName(current)}'),
-        children: [
-          for (final mode in modes)
-            SimpleDialogOption(
-              onPressed: () => Navigator.pop(context, mode),
-              child: Text(_modeName(mode)),
-            ),
-        ],
-      ),
-    );
-    if (!mounted || selected == null || widget.display != display) return;
-    await _apply(
-      display,
-      selected,
-      remember: _same(selected, _map(response['remembered'])),
-    );
-  });
-
-  Future<void> _apply(
-    String display,
-    Map<String, Object?> mode, {
-    bool remember = false,
-  }) async {
-    if (_modeBusy || _preview != null) return;
-    widget.release();
-    setState(() => _modeBusy = true);
-    try {
-      final response = await widget.native.remote(
-        widget.viewer,
-        'apply',
-        fields: {'display': display, 'mode': mode},
-      );
-      if (!mounted) return;
-      final result = _map(response['ok']);
-      setState(() {
-        _preview = result;
-        _remember = remember;
-        _expires = DateTime.now().add(
-          Duration(milliseconds: result['expires_ms'] as int? ?? 14000),
-        );
-      });
-      widget.onModePreview();
-    } finally {
-      if (mounted) setState(() => _modeBusy = false);
-    }
-  }
-
-  Future<void> _finishMode(bool confirm) => _run(() async {
-    final token = _preview?['token'] as int?;
-    if (token == null || _modeBusy) return;
-    setState(() => _modeBusy = true);
-    try {
-      final response = await widget.native.remote(
-        widget.viewer,
-        confirm ? 'confirm' : 'rollback',
-        fields: {'token': token},
-        remember: confirm && _remember,
-      );
-      if (mounted) {
-        setState(() {
-          _preview = null;
-          _expires = null;
-        });
-        if (response['warning'] != null) _message('画面已确认，本机无法记住此分辨率。');
-      }
-    } finally {
-      if (mounted) setState(() => _modeBusy = false);
-    }
-  });
-
-  Future<void> _clipboard(String task) => _run(() async {
-    widget.release();
-    if (task == 'send') {
-      final text = (await Clipboard.getData(Clipboard.kTextPlain))?.text ?? '';
-      await widget.native.remote(
-        widget.viewer,
-        'clipboard_write',
-        fields: {'text': text},
-      );
-      if (mounted) _message('文本已发送到被控端。');
-    } else {
-      final reply = await widget.native.remote(widget.viewer, 'clipboard_read');
-      final text = _map(reply['ok'])['text'] as String? ?? '';
-      await Clipboard.setData(ClipboardData(text: text));
-      if (mounted) _message('已复制被控端文本。');
-    }
-  });
-
-  Future<void> _text() => _run(() async {
-    widget.release();
-    final generation = widget.generation;
-    final text = await showDialog<String>(
-      context: context,
-      builder: (_) => const _CommittedText(),
-    );
-    if (mounted &&
-        text != null &&
-        generation == widget.generation &&
-        widget.canInput) {
-      await widget.native.remote(
-        widget.viewer,
-        'text',
-        fields: {'generation': generation, 'text': text},
-      );
-    }
-  });
-
-  Future<void> _setVolume(int level) => _run(() async {
-    if (level > 0) _previousVolume = level;
-    await widget.native.request(widget.viewer, {
-      'operation': 'volume',
-      'level': level,
-    });
-  });
-
-  Future<void> _volumePanel() => _run(() async {
-    widget.release();
-    var level = _volume.toDouble();
-    final result = await showDialog<int>(
-      context: context,
-      builder: (context) => StatefulBuilder(
-        builder: (context, update) => AlertDialog(
-          title: const Text('远端音量'),
-          content: Slider(
+          child: NdSlider(
+            min: 0,
             value: level,
             max: 100,
             divisions: 20,
             label: '${level.round()}%',
-            onChanged: (value) => update(() => level = value),
+            onChanged: (v) => update(() => level = v),
           ),
-          actions: [
-            TextButton(
-              onPressed: () => Navigator.pop(context, 0),
-              child: const Text('静音'),
-            ),
-            FilledButton(
-              onPressed: () => Navigator.pop(context, level.round()),
-              child: const Text('应用'),
-            ),
-          ],
         ),
       ),
     );
-    if (mounted && result != null) await _setVolume(result);
+    if (context.mounted && result != null && viewer == session.viewer) {
+      await session.setVolume(result);
+    }
   });
 
-  void _files() {
-    widget.release();
-    showDialog<void>(
-      context: context,
+  Future<void> files() => _run((backend, viewer) async {
+    if (!hasFiles) return;
+    final capabilities = CollaborationCapability.values
+        .where(session.allows)
+        .fold(0, (mask, item) => mask | item.bit);
+    await NdModal.show<void>(
+      context,
       builder: (_) => FilePanel(
-        initialDirectory: widget.downloadRoot,
-        native: widget.native,
-        viewer: widget.viewer,
-        capabilities: _grant ?? 0,
+        native: backend,
+        viewer: viewer,
+        capabilities: capabilities,
+        initialDirectory: session.launch.settings.downloadRoot,
       ),
     );
-  }
+  });
 
-  @override
-  Widget build(BuildContext context) {
-    if (_grant == null) return const SizedBox.shrink();
-    final hasFiles =
-        _can(CollaborationCapability.fileRead) ||
-        _can(CollaborationCapability.fileWrite);
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Wrap(
-          spacing: 6,
-          runSpacing: 4,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            TextButton.icon(
-              icon: const Icon(Icons.tune),
-              label: const Text('画质'),
-              onPressed: _quality,
-            ),
-            if (_can(CollaborationCapability.display) &&
-                widget.display.isNotEmpty)
-              TextButton(
-                onPressed: _modeBusy || _preview != null ? null : _chooseMode,
-                child: const Text('分辨率'),
-              ),
-            if (_can(CollaborationCapability.audio)) ...[
-              IconButton(
-                tooltip: _volume == 0 ? '恢复远端声音' : '静音',
-                onPressed: () => _setVolume(_volume == 0 ? _previousVolume : 0),
-                icon: Icon(_volume == 0 ? Icons.volume_off : Icons.volume_up),
-              ),
-              TextButton(onPressed: _volumePanel, child: const Text('音量')),
-            ],
-            if (_can(CollaborationCapability.clipboard))
-              PopupMenuButton<String>(
-                tooltip: '文本剪贴板',
-                onSelected: _clipboard,
-                icon: const Icon(Icons.content_paste),
-                itemBuilder: (context) => const [
-                  PopupMenuItem(value: 'send', child: Text('发送本机剪贴板文本')),
-                  PopupMenuItem(value: 'read', child: Text('取回远端剪贴板文本')),
-                ],
-              ),
-            if (_can(CollaborationCapability.text) && widget.canInput)
-              TextButton(onPressed: _text, child: const Text('输入文本')),
-            if (!widget.hasControlGrant)
-              TextButton(
-                onPressed: () => _run(() async {
-                  await widget.native.request(widget.viewer, {
-                    'operation': 'request_control',
-                  });
-                }),
-                child: const Text('申请控制'),
-              ),
-            if (hasFiles)
-              TextButton.icon(
-                onPressed: _files,
-                icon: const Icon(Icons.folder_outlined),
-                label: const Text('文件'),
-              ),
-            IconButton(
-              tooltip: '连接与媒体统计',
-              icon: const Icon(Icons.monitor_heart_outlined),
-              onPressed: () {
-                widget.release();
-                showDialog<void>(
-                  context: context,
-                  builder: (_) => _Diagnostics(
-                    native: widget.native,
-                    viewer: widget.viewer,
-                    scale: widget.scale,
-                  ),
-                );
-              },
-            ),
-          ],
-        ),
-        if (_preview case final preview?) _previewBar(preview),
-      ],
-    );
-  }
-
-  Widget _previewBar(Map<String, Object?> preview) {
-    final mode = _map(preview['mode']);
-    final end = _expires ?? DateTime.now();
-    final seconds =
-        ((end.difference(DateTime.now()).inMilliseconds + 999) ~/ 1000).clamp(
-          0,
-          15,
-        );
-    final newFrame =
-        widget.frameWidth > 0 &&
-        widget.frameHeight > 0 &&
-        (widget.frameWidth * (mode['height'] as int) -
-                    widget.frameHeight * (mode['width'] as int))
-                .abs() <=
-            widget.frameWidth * 4;
-    return Wrap(
-      spacing: 8,
-      crossAxisAlignment: WrapCrossAlignment.center,
-      children: [
-        Text('保留 ${_modeName(mode)}？$seconds 秒后恢复'),
-        FilterChip(
-          label: const Text('记住此选择'),
-          selected: _remember,
-          onSelected: (value) => setState(() => _remember = value),
-        ),
-        FilledButton(
-          onPressed: !_modeBusy && newFrame ? () => _finishMode(true) : null,
-          child: const Text('保留'),
-        ),
-        TextButton(
-          onPressed: _modeBusy ? null : () => _finishMode(false),
-          child: const Text('恢复'),
-        ),
-      ],
-    );
-  }
+  Future<void> diagnostics() => _run(
+    (backend, viewer) => NdModal.show<void>(
+      context,
+      builder: (_) => _Diagnostics(
+        native: backend,
+        viewer: viewer,
+        measurements: session.measurements,
+      ),
+    ),
+  );
+  Future<void> requestControl() => _run((backend, viewer) async {
+    await backend.request(viewer, {'operation': 'request_control'});
+  });
 }
 
 class _CommittedText extends StatefulWidget {
@@ -491,26 +183,27 @@ class _CommittedTextState extends State<_CommittedText> {
   }
 
   @override
-  Widget build(BuildContext context) => AlertDialog(
-    title: const Text('输入文本'),
-    content: TextField(
-      autofocus: true,
-      controller: _text,
-      maxLength: 1200,
-      minLines: 3,
-      maxLines: 8,
-      decoration: const InputDecoration(labelText: '发送给被控端当前输入位置'),
-    ),
+  Widget build(BuildContext context) => NdModal(
+    title: '输入文本',
     actions: [
-      TextButton(
+      NdButton(
+        variant: NdButtonVariant.ghost,
         onPressed: () => Navigator.pop(context),
         child: const Text('取消'),
       ),
-      FilledButton(
+      NdButton(
+        variant: NdButtonVariant.accent,
         onPressed: () => Navigator.pop(context, _text.text),
         child: const Text('发送'),
       ),
     ],
+    child: NdInput(
+      autofocus: true,
+      controller: _text,
+      inputFormatters: [LengthLimitingTextInputFormatter(1200)],
+      lines: 4,
+      label: '发送给被控端当前输入位置',
+    ),
   );
 }
 
@@ -518,11 +211,11 @@ class _Diagnostics extends StatefulWidget {
   const _Diagnostics({
     required this.native,
     required this.viewer,
-    required this.scale,
+    required this.measurements,
   });
   final NativeCollaboration native;
   final int viewer;
-  final SurfaceScale scale;
+  final SurfaceMeasurements measurements;
 
   @override
   State<_Diagnostics> createState() => _DiagnosticsState();
@@ -531,6 +224,9 @@ class _Diagnostics extends StatefulWidget {
 class _DiagnosticsState extends State<_Diagnostics> {
   Timer? _clock;
   bool _loading = false;
+  final _senderAge = Stopwatch();
+  final _quantizer = VideoQuantizer();
+  double? _qp;
   Map<String, Object?> _sent = const {}, _local = const {};
 
   @override
@@ -541,6 +237,7 @@ class _DiagnosticsState extends State<_Diagnostics> {
   }
 
   Future<void> _refresh() async {
+    setState(() => _local = widget.native.inspect(widget.viewer));
     if (_loading) return;
     _loading = true;
     try {
@@ -548,16 +245,14 @@ class _DiagnosticsState extends State<_Diagnostics> {
       if (mounted) {
         setState(() {
           _sent = _map(reply['ok']);
-          _local = widget.native.inspect(widget.viewer);
+          _qp = _quantizer.sample(_map(_sent['media']));
+          _senderAge
+            ..reset()
+            ..start();
         });
       }
     } on CollaborationIssue {
-      if (mounted) {
-        setState(() {
-          _sent = const {};
-          _local = widget.native.inspect(widget.viewer);
-        });
-      }
+      // Keep the last remote sample, with its age. Local readings keep advancing.
     } finally {
       _loading = false;
     }
@@ -573,6 +268,9 @@ class _DiagnosticsState extends State<_Diagnostics> {
   Widget build(BuildContext context) {
     final info = _map(_local['session']);
     final received = _map(info['media']);
+    final engine = mediaTransportEngine(received, _local['transport_engine']);
+    final fallback = nativeFallbackLabel(_local['native_fallback_reason']);
+    final nativeIssue = _local['native_diagnostic'];
     final sender = _map(_sent['media']);
     final ice = _map(received['ice']);
     final audio = _map(_sent['audio']);
@@ -580,118 +278,156 @@ class _DiagnosticsState extends State<_Diagnostics> {
     final quality = _map(info['quality']);
     final configured = VideoQuality.fromJson(quality);
     final decoded = _map(_local['decoded_frame']);
-    final frame = Size(
-      (decoded['width'] as num?)?.toDouble() ?? 0,
-      (decoded['height'] as num?)?.toDouble() ?? 0,
-    );
-    final window = MediaQuery.sizeOf(context);
-    final ratio = MediaQuery.devicePixelRatioOf(context);
-    final padding = View.of(context).padding;
-    final viewport = Size(
-      window.width - (padding.left + padding.right) / ratio,
-      window.height - (padding.top + padding.bottom) / ratio,
-    );
-    final drawn = frame.isEmpty || viewport.isEmpty
-        ? Size.zero
-        : remoteFrameLayout(viewport, frame, widget.scale, ratio) * ratio;
+    final geometry = widget.measurements.latest;
     final bitrate = sender['target_bitrate_bps'];
-    final reason = switch (sender['limitation']) {
-      'bandwidth' => '网络带宽',
-      'cpu' => '编码负载',
-      'other' => '媒体引擎限制',
-      'none' => '未触发',
-      _ => '等待统计',
-    };
+    final reason =
+        encodingLimit(sender['limitation']) ??
+        (sender['limitation'] == 'none' ? '未触发' : '等待统计');
+    final recovery = (info['recovery'] as List? ?? const [])
+        .whereType<Map>()
+        .toList();
     final preferred = sender['requested_codec'] as String?;
     final negotiated = sender['negotiated_codec'] as String?;
-    return AlertDialog(
-      title: const Text('连接与媒体统计'),
-      scrollable: true,
-      content: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        mainAxisSize: MainAxisSize.min,
-        children: [
-          Text('远端采集  ${_size(sender['source_size'])}'),
-          Text('送入编码  ${_size(sender['capture_size'])}'),
-          Text('实际发送  ${_size(sender['frame_size'])}'),
-          Text('本机解码  ${_size(decoded)}'),
-          if (!drawn.isEmpty)
-            Text('本地绘制  ${drawn.width.round()} × ${drawn.height.round()}'),
-          if (quality.isNotEmpty) ...[
-            Text(
-              '传输上限  ${configured.resolution.label} · ${configured.fps} FPS',
-            ),
-            if (configured.maxMbps case final int maxMbps)
-              Text('码率上限  $maxMbps Mbps'),
-          ],
-          if (sender['capture_work_ms'] case final num work)
-            Text('最近一帧采集与转换  ${_number(work)} ms'),
-          Text('编码限制  $reason'),
-          const SizedBox(height: 12),
-          Text(
-            '网络  ${ice.isEmpty
-                ? '等待统计'
-                : ice['relayed'] == true
-                ? 'TURN 中继'
-                : '点对点直连'}',
-          ),
-          const Text('会话加密  DTLS / SRTP'),
-          if (ice['protocol'] case final String protocol)
-            Text('传输协议  ${protocol.toUpperCase()}'),
-          Text('网络 RTT  ${_number(ice['rtt_ms'])} ms'),
-          Text(
-            '接收  ${_number(info['frames_per_second'])} FPS · ${_number(info['kilobits_per_second'])} kbit/s',
-          ),
-          if (bitrate is num) Text('发送目标  ${_number(bitrate / 1000000)} Mbps'),
-          const SizedBox(height: 12),
-          if (negotiated != null)
-            Text(
-              preferred == null || negotiated == preferred
-                  ? '视频格式  ${negotiated.toUpperCase()}'
-                  : '视频格式  ${negotiated.toUpperCase()} · 对端偏好 ${preferred.toUpperCase()}',
-            )
-          else if (received['video_codec'] case final String codec)
-            Text('视频格式  ${codec.split('/').last.toUpperCase()}'),
-          Text('编码  ${sender['codec_implementation'] ?? '—'}'),
-          Text('解码  ${received['codec_implementation'] ?? '—'}'),
-          Text(
-            '平均编解码耗时  ${_number(sender['average_codec_ms'])} / ${_number(received['average_codec_ms'])} ms',
-          ),
-          Text(
-            '丢帧  ${received['dropped_frames'] ?? '—'} · 丢包  ${received['lost_packets'] ?? '—'}',
-          ),
-          Text('平均抖动缓冲  ${_number(received['average_jitter_ms'])} ms'),
-          Text(
-            '系统声音  ${audio['available'] == true ? '采集中' : '未采集'} · 解码 ${sound['decoded'] ?? 0} 帧',
-          ),
-        ],
-      ),
+    return NdModal(
+      title: '连接与媒体统计',
+      width: 560,
+      closable: false,
       actions: [
-        TextButton(
+        NdButton(
+          variant: NdButtonVariant.ghost,
           onPressed: () => Navigator.pop(context),
           child: const Text('关闭'),
         ),
       ],
+      child: DefaultTextStyle.merge(
+        style: NdTextStyle.tnum,
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            if (_senderAge.isRunning && _senderAge.elapsed.inSeconds >= 4)
+              Text('上次收到被控端统计距今 ${_senderAge.elapsed.inSeconds} 秒'),
+            Text('远端采集  ${_size(sender['source_size'])}'),
+            Text('送入编码  ${_size(sender['capture_size'])}'),
+            Text('实际发送  ${_size(sender['frame_size'])}'),
+            if (sender['text_detail'] case final bool enhanced)
+              Text('采集帧文字增强  ${enhanced ? '已启用' : '已关闭'}'),
+            Text('本机解码  ${_size(decoded)}'),
+            if (geometry != null) ...[
+              Text('本地视口  ${mediaDimensions(geometry.viewport)} 物理像素'),
+              Text(
+                '本地绘制  ${mediaDimensions(geometry.drawn)} · ${(geometry.scale * 100).toStringAsFixed(1)}%',
+              ),
+              Text(
+                '屏幕倍率  ${geometry.dpr} · ${geometry.filter == FilterQuality.none ? '像素对齐' : '重采样'}',
+              ),
+            ],
+            if (quality.isNotEmpty) ...[
+              Text(
+                '传输上限  ${configured.resolution.label} · ${configured.fps == 0 ? '自动帧率' : '${configured.fps} FPS'}',
+              ),
+              if (configured.maxMbps case final int maxMbps)
+                Text('码率上限  $maxMbps Mbps'),
+            ],
+            if (sender['prepare_ms'] case final num prepare)
+              Text('最近一帧转换与缩放  ${_number(prepare)} ms'),
+            if (sender['submit_ms'] case final num submit)
+              Text('提交给媒体引擎  ${_number(submit)} ms'),
+            if (sender['bitrate_ceiling_bps'] case final num cap)
+              Text('生效码率上限  ${_number(cap / 1000000)} Mbps'),
+            Text('编码限制  $reason'),
+            if (_qp case final qp?) Text('最近采样平均 QP  ${qp.toStringAsFixed(1)}'),
+            if (received['still_rgb'] case final bool enabled)
+              Text(
+                '静帧无损  ${enabled ? (received['color_conversion'] == 'RGB · 静止画面无损' ? '正在显示原始 RGB' : '已协商，当前显示视频') : '本次连接未协商'}',
+              ),
+            const SizedBox(height: NdSpace.md),
+            Text(
+              '网络  ${ice.isEmpty
+                  ? '等待统计'
+                  : ice['relayed'] == true
+                  ? 'TURN 中继'
+                  : '点对点直连'}',
+            ),
+            if (engine == 'native-udp-v1') ...[
+              const Text('传输引擎  Native UDP · FEC'),
+              const Text('会话加密  ChaCha20-Poly1305'),
+              if (received['loss_rate_permille'] case final num loss)
+                Text('接收丢包率  ${(loss / 10).toStringAsFixed(1)}%'),
+              if (received['fec_recovered_shards'] case final int recovered)
+                Text('FEC 恢复分片  $recovered'),
+            ] else if (engine == 'webrtc') ...[
+              const Text('传输引擎  WebRTC'),
+              if (fallback != null) Text('Native UDP 回退原因  $fallback'),
+              const Text('会话加密  DTLS / SRTP'),
+            ] else
+              const Text('传输引擎  等待统计'),
+            if (nativeIssue case {
+              'code': final String code,
+              'detail': final String detail,
+            })
+              Text('最近 Native UDP 诊断  $code · $detail'),
+            if (ice['protocol'] case final String protocol)
+              Text('ICE 候选协议  ${protocol.toUpperCase()}'),
+            if (ice['relayed'] == true) ...[
+              Text('主控端到 TURN  ${turnTransport(ice)}'),
+              Text('被控端到 TURN  ${turnTransport(sender['ice'])}'),
+            ],
+            Text('网络 RTT  ${_number(ice['rtt_ms'])} ms'),
+            Text(
+              '接收  ${_number(info['frames_per_second'])} FPS · ${_number(info['kilobits_per_second'])} kbit/s',
+            ),
+            if (bitrate is num)
+              Text('发送目标  ${_number(bitrate / 1000000)} Mbps'),
+            const SizedBox(height: NdSpace.md),
+            if (received['chroma_444'] == true)
+              const Text('视频格式  HEVC 4:4:4 硬编')
+            else if (negotiated != null)
+              Text(
+                preferred == null || negotiated == preferred
+                    ? '视频格式  ${negotiated.toUpperCase()}'
+                    : '视频格式  ${negotiated.toUpperCase()} · 对端偏好 ${preferred.toUpperCase()}',
+              )
+            else if (received['video_codec'] case final String codec)
+              Text('视频格式  ${codec.split('/').last.toUpperCase()}'),
+            Text('编码  ${sender['codec_implementation'] ?? '—'}'),
+            if (sender['mf_software_fallback'] == true)
+              const Text('被控端 Media Foundation 编码已触发软件回退'),
+            Text('解码  ${received['codec_implementation'] ?? '—'}'),
+            if (received['color_conversion'] case final String color)
+              Text('解码帧颜色  $color'),
+            if (_local['render_backend'] == 'gpu_native')
+              const Text('渲染路径  GPU 纹理直出'),
+            Text(
+              '平均编解码耗时  ${_number(sender['average_codec_ms'])} / ${_number(received['average_codec_ms'])} ms',
+            ),
+            Text(
+              '丢帧  ${received['dropped_frames'] ?? '—'} · 丢包  ${received['lost_packets'] ?? '—'}',
+            ),
+            Text('平均抖动缓冲  ${_number(received['average_jitter_ms'])} ms'),
+            if (recovery.length > 1) ...[
+              const Divider(),
+              const Text('近期连接事件（距会话启动）'),
+              for (final event in recovery.reversed.take(6))
+                if (event['at_ms'] case final num at)
+                  Text(
+                    '${(at / 1000).toStringAsFixed(1)} s  ${recoveryStageLabels[event['stage']] ?? '连接状态变化'}',
+                  ),
+            ],
+            if (received['retransmitted_packets'] case final num packets)
+              Text('收到的视频重传包  $packets'),
+            Text(
+              '系统声音  ${audio['available'] == true ? '采集中' : '未采集'} · 解码 ${sound['decoded'] ?? 0} 帧',
+            ),
+          ],
+        ),
+      ),
     );
   }
 }
 
-String _size(Object? value) {
-  final size = _map(value);
-  final width = size['width'];
-  final height = size['height'];
-  return width is num && height is num && width > 0 && height > 0
-      ? '$width × $height'
-      : '—';
-}
+String _size(Object? value) => mediaDimensions(mediaFrameSize(value));
 
 Map<String, Object?> _map(Object? value) =>
     value is Map ? value.cast<String, Object?>() : const {};
-bool _same(Map first, Map second) => [
-  'width',
-  'height',
-  'refresh_millihz',
-].every((key) => first[key] == second[key]);
 String _number(Object? item) => item is num ? item.toStringAsFixed(1) : '—';
-String _modeName(Map mode) =>
-    '${mode['width']} × ${mode['height']} · ${_number((mode['refresh_millihz'] as int? ?? 0) / 1000)} Hz';

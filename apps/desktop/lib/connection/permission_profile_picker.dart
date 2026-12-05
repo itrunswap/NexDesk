@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 
 import '../lan/capability_choices.dart';
 import '../lan/native_collaboration.dart' show CollaborationCapability;
+import '../ui/components/nd_components.dart';
+import '../ui/theme/nd_theme.dart';
 import 'session_permissions.dart';
 
 enum _Profile {
@@ -50,14 +52,12 @@ class _PermissionProfilePickerState extends State<PermissionProfilePicker> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        DropdownButtonFormField<_Profile>(
-          initialValue: _profile,
-          isExpanded: true,
-          decoration: InputDecoration(labelText: widget.label),
-          items: [
-            for (final profile in _Profile.values)
-              DropdownMenuItem(value: profile, child: Text(profile.label)),
-          ],
+        NdSelect<_Profile>(
+          value: _profile,
+          label: widget.label,
+          options: {
+            for (final profile in _Profile.values) profile: profile.label,
+          },
           onChanged: (next) {
             if (next == null) return;
             setState(() => _profile = next);
@@ -66,12 +66,13 @@ class _PermissionProfilePickerState extends State<PermissionProfilePicker> {
             }
           },
         ),
-        const SizedBox(height: 6),
+        const SizedBox(height: NdSpace.sm),
         Text(value.summary, style: Theme.of(context).textTheme.bodySmall),
         if (_profile == _Profile.custom) ...[
-          SwitchListTile(
-            contentPadding: EdgeInsets.zero,
-            title: const Text('键鼠控制'),
+          const SizedBox(height: NdSpace.sm),
+          NdSwitch(
+            label: '键鼠控制',
+            showLabel: true,
             value: value.control,
             onChanged: (enabled) => widget.onChanged(
               SessionPermissions(

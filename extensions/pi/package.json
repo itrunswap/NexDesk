@@ -1,6 +1,6 @@
 {
-  "name": "@nexdesk/pi-remote-desktop",
-  "version": "0.1.0",
+  "name": "@twinsill/pi-remote-desktop",
+  "version": "0.1.14",
   "private": true,
   "type": "module",
   "pi": {

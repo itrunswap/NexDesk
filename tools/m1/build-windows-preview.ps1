@@ -1,7 +1,7 @@
 param(
     [Parameter(Mandatory)]
     [string]$FlutterRoot,
-    [ValidateSet('lib/main.dart', 'test_support/native_render_probe.dart')]
+    [ValidateSet('lib/main.dart', 'test_support/native_render_probe.dart', 'test_support/wall_render_probe.dart')]
     [string]$DartTarget = 'lib/main.dart',
     [ValidatePattern('^[a-zA-Z0-9-]+$')]
     [string]$DesktopBundle,
@@ -13,6 +13,7 @@ param(
     [string]$SigningThumbprint,
     [ValidatePattern('^https://')]
     [string]$TimestampUrl,
+    [switch]$NativeOnly,
     [switch]$SkipCargo,
     [switch]$SkipPub
 )
@@ -35,7 +36,7 @@ $version = [regex]::Match($pubspec, '(?m)^version:[ \t]*(?<name>(?<major>\d+)\.(
 if (-not $version.Success) { throw 'Expected a version in apps/desktop/pubspec.yaml.' }
 $build = if ($version.Groups['build'].Success) { $version.Groups['build'].Value } else { '0' }
 $profile = $Configuration.ToLowerInvariant()
-$bundleName = if ($DesktopBundle) { $DesktopBundle } elseif ($Configuration -eq 'Release') { 'nexdesk-windows-x64-release' } elseif ($DartTarget -eq 'lib/main.dart') { 'm1-windows-x64' } else { 'm1-render-probe-x64' }
+$bundleName = if ($DesktopBundle) { $DesktopBundle } elseif ($NativeOnly) { "nexdesk-windows-x64-native-$profile" } elseif ($Configuration -eq 'Release') { 'nexdesk-windows-x64-release' } elseif ($DartTarget -eq 'lib/main.dart') { 'm1-windows-x64' } else { 'm1-render-probe-x64' }
 $preview = Join-Path $desktop "build\$bundleName"
 $assets = Join-Path $desktop "build\assemble-$bundleName-$profile"
 $data = Join-Path $preview 'data'
@@ -47,13 +48,14 @@ try {
     if (-not $SkipCargo) {
         $cargoArgs = @('build','--locked','-p','nexdesk-ffi','-p','nexdesk-agent')
         if ($Configuration -eq 'Release') { $cargoArgs += '--release' }
+        if ($NativeOnly) { $cargoArgs += '--no-default-features' }
         cargo @cargoArgs
         Check-NativeExit 'Rust build'
     }
     $env:FLUTTER_ROOT = $sdkPath
     $targetRoot = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { Join-Path $root 'target' }
     $native = (Resolve-Path -LiteralPath (Join-Path $targetRoot "$profile\nexdesk_ffi.dll")).Path
-    $agent = (Resolve-Path -LiteralPath (Join-Path $targetRoot "$profile\nexdesk-agent.exe")).Path
+    $agent = (Resolve-Path -LiteralPath (Join-Path $targetRoot "$profile\twinsill-agent.exe")).Path
     $desktopDefines = @()
     if ($DartTarget -ne 'lib/main.dart') {
         $desktopDefines += "NEXDESK_CORE_LIBRARY=$native"
@@ -125,12 +127,12 @@ try {
     & rc.exe /nologo /I $runner /fo $resource $versionedResource
     Check-NativeExit 'Runner resources'
 
-    $cppFiles = @('flutter_window.cpp','main.cpp','preview_texture.cpp','utils.cpp','win32_window.cpp') |
+    $cppFiles = @('flutter_window.cpp','main.cpp','preview_texture.cpp','gpu_preview.cpp','utils.cpp','win32_window.cpp') |
         ForEach-Object { Join-Path $runner $_ }
     $cppFiles += Join-Path $desktop 'windows\flutter\generated_plugin_registrant.cc'
     $cppFiles += @('core_implementations.cc','standard_codec.cc','flutter_engine.cc','flutter_view_controller.cc','plugin_registrar.cc') |
         ForEach-Object { Join-Path $wrapper $_ }
-    $exe = Join-Path $preview 'nexdesk_desktop.exe'
+    $exe = Join-Path $preview 'twinsill_desktop.exe'
     $manifest = Join-Path $runner 'runner.exe.manifest'
     $compilerArgs = @(
         '/nologo', '/W4', '/WX', '/wd4100', '/utf-8', '/std:c++17', '/EHsc', '/MD', '/DUNICODE',
@@ -141,7 +143,7 @@ try {
     $linkerArgs = @(
         '/link', '/SUBSYSTEM:WINDOWS', '/MANIFEST:EMBED', "/MANIFESTINPUT:$manifest",
         (Join-Path $engine 'flutter_windows.dll.lib'), 'user32.lib', 'gdi32.lib',
-        'dwmapi.lib', 'shell32.lib', 'ole32.lib', 'advapi32.lib'
+        'dwmapi.lib', 'shell32.lib', 'ole32.lib', 'advapi32.lib', 'd3d11.lib', 'dxgi.lib', 'd3dcompiler.lib'
     )
     & cl.exe @compilerArgs @cppFiles $resource @linkerArgs
     Check-NativeExit 'Native texture runner'
@@ -149,7 +151,7 @@ try {
         Get-Command signtool.exe -ErrorAction Stop | Out-Null
         $signArgs = @('sign', '/sha1', $SigningThumbprint, '/fd', 'SHA256')
         if ($TimestampUrl) { $signArgs += @('/tr', $TimestampUrl, '/td', 'SHA256') }
-        foreach ($signedFile in @($exe, (Join-Path $preview 'nexdesk-agent.exe'), (Join-Path $preview 'nexdesk_ffi.dll'))) {
+        foreach ($signedFile in @($exe, (Join-Path $preview 'twinsill-agent.exe'), (Join-Path $preview 'nexdesk_ffi.dll'))) {
             & signtool.exe @signArgs $signedFile
             Check-NativeExit 'Authenticode signing'
             & signtool.exe verify /pa /v $signedFile

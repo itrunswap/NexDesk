@@ -1,10 +1,18 @@
 [package]
 name = "nexdesk-agent"
-description = "NexDesk user-session host"
+description = "Twinsill user-session host"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[[bin]]
+name = "twinsill-agent"
+path = "src/main.rs"
+
+[features]
+default = ["webrtc"]
+webrtc = ["nexdesk-media/webrtc", "nexdesk-session/webrtc"]
 
 [dependencies]
 axum.workspace = true
@@ -14,12 +22,13 @@ nexdesk-directory.workspace = true
 nexdesk-files.workspace = true
 nexdesk-media.workspace = true
 nexdesk-platform.workspace = true
-nexdesk-session.workspace = true
+nexdesk-session = { workspace = true, features = ["native"] }
 nexdesk-store.workspace = true
 portable-pty = "0.9.0"
 ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+subtle.workspace = true
 tokio.workspace = true
 tokio-tungstenite.workspace = true
 futures-util.workspace = true
@@ -30,6 +39,9 @@ libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_JobObjects", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+
+[dev-dependencies]
+tempfile.workspace = true
 
 [lints]
 workspace = true

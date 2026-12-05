@@ -24,7 +24,13 @@ export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$root/target}
 export MACOSX_DEPLOYMENT_TARGET=12.0
 mkdir -p "$CARGO_TARGET_DIR" "target/release-$version"
 export CARGO_TARGET_DIR=$(cd "$CARGO_TARGET_DIR" && pwd)
-output="$root/target/release-$version/NexDesk-$version-Desktop-macOS-$package_arch.zip"
+product=Twinsill
+prefix=twinsill
+if [[ ! -f apps/web/public/twinsill.svg ]]; then
+    product=NexDesk
+    prefix=nexdesk
+fi
+output="$root/target/release-$version/$product-$version-Desktop-macOS-$package_arch.zip"
 if [[ -e $output ]]; then
     printf 'Archive already exists: %s\n' "$output" >&2
     exit 2
@@ -45,14 +51,14 @@ xcodebuild -workspace macos/Runner.xcworkspace -scheme Runner -configuration Rel
     -destination 'generic/platform=macOS' -derivedDataPath "$PWD/build/macos" \
     "ARCHS=$architecture" ONLY_ACTIVE_ARCH=NO CODE_SIGNING_ALLOWED=NO
 
-app="$PWD/build/macos/Build/Products/Release/NexDesk.app"
-for name in nexdesk-agent nexdesk-cli libnexdesk_ffi.dylib; do
+app="$PWD/build/macos/Build/Products/Release/$product.app"
+for name in "$prefix-agent" "$prefix-cli" libnexdesk_ffi.dylib; do
     install -m 755 "$native/$name" "$app/Contents/MacOS/$name"
 done
-for name in NexDesk nexdesk-agent nexdesk-cli libnexdesk_ffi.dylib; do
+for name in "$product" "$prefix-agent" "$prefix-cli" libnexdesk_ffi.dylib; do
     lipo "$app/Contents/MacOS/$name" -verify_arch "$architecture"
 done
-"$app/Contents/MacOS/nexdesk-cli" check-id 012345678
+"$app/Contents/MacOS/$prefix-cli" check-id 012345678
 
 notices=$(mktemp -d "${TMPDIR:-/tmp}/nexdesk-notices.XXXXXX")
 trap 'rm -f "$notices/THIRD-PARTY-NOTICES.txt"; rmdir "$notices"' EXIT
@@ -66,7 +72,7 @@ else
     for component in "$app"/Contents/Frameworks/*.framework "$app"/Contents/Frameworks/*.dylib; do
         if [[ -e $component ]]; then codesign --force --sign - "$component"; fi
     done
-    for name in nexdesk-agent nexdesk-cli libnexdesk_ffi.dylib; do
+    for name in "$prefix-agent" "$prefix-cli" libnexdesk_ffi.dylib; do
         codesign --force --sign - "$app/Contents/MacOS/$name"
     done
     codesign --force --sign - "$app"

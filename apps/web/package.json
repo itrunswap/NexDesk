@@ -1,6 +1,6 @@
 {
-  "name": "nexdesk-web",
-  "version": "0.1.0",
+  "name": "twinsill-web",
+  "version": "0.1.14",
   "private": true,
   "type": "module",
   "scripts": {

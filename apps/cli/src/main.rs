@@ -24,15 +24,15 @@ mod terminal;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
-const USAGE: &str = "NexDesk CLI
+const USAGE: &str = "Twinsill CLI
 
 Usage:
-  nexdesk-cli doctor
-  nexdesk-cli check-id DEVICE_ID
-  nexdesk-cli check-lan IP PORT
-  nexdesk-cli view DIRECTORY DEVICE_ID [--control] [--audio]
+  twinsill-cli doctor
+  twinsill-cli check-id DEVICE_ID
+  twinsill-cli check-lan IP PORT
+  twinsill-cli view DIRECTORY DEVICE_ID [--control] [--audio]
                   [--render auto|ansi|kitty|sixel] [--pin FINGERPRINT]
-  nexdesk-cli shell DIRECTORY DEVICE_ID [--pin FINGERPRINT]
+  twinsill-cli shell DIRECTORY DEVICE_ID [--pin FINGERPRINT]
 
 The password prompt has no echo. Desktop viewing starts muted.
 Use Ctrl+G to enter the local command prompt and Ctrl+Q to disconnect.
@@ -40,13 +40,14 @@ Use Ctrl+G to enter the local command prompt and Ctrl+Q to disconnect.
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> ExitCode {
+    nexdesk_session::NativeIceLog::install_if_unset();
     let args: Vec<_> = env::args().skip(1).collect();
     match args.as_slice() {
         [] => show_help(),
         [help] if help == "--help" || help == "-h" => show_help(),
         [doctor] if doctor == "doctor" => {
             println!(
-                "NexDesk CLI {} ({}-{})",
+                "Twinsill CLI {} ({}-{})",
                 env!("CARGO_PKG_VERSION"),
                 env::consts::OS,
                 env::consts::ARCH,
@@ -63,7 +64,7 @@ async fn main() -> ExitCode {
             match run(command, server, device, flags).await {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
-                    eprintln!("NexDesk CLI: {error}");
+                    eprintln!("Twinsill CLI: {error}");
                     ExitCode::FAILURE
                 }
             }
@@ -81,6 +82,7 @@ struct Target {
     pin: Option<HostIdentity>,
     capabilities: Capabilities,
     input: bool,
+    start_chroma_444: bool,
 }
 
 impl Target {
@@ -102,6 +104,10 @@ impl Target {
                 capabilities: Some(self.capabilities),
                 controller: None,
                 force_relay: false,
+                system_cursor: false,
+                allow_native: true,
+                start_chroma_444: self.start_chroma_444,
+                native_diagnostics: None,
             },
             async move |identity| pin.is_some() || confirm(identity).await,
             waiting,
@@ -122,6 +128,7 @@ async fn run(command: &str, server: &str, device: &str, flags: &[String]) -> Res
             Capabilities::default()
         },
         input: false,
+        start_chroma_444: false,
     };
     let mut backend = None;
     let mut flags = flags.iter().map(String::as_str);
@@ -157,6 +164,8 @@ async fn run(command: &str, server: &str, device: &str, flags: &[String]) -> Res
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(invalid("an interactive terminal is required").into());
     }
+    let backend = backend.unwrap_or_else(render::Backend::detect);
+    target.start_chroma_444 = command == "view" && backend != render::Backend::Ansi;
     let code = tokio::task::spawn_blocking(|| {
         let temporary = Zeroizing::new(rpassword::prompt_password("Connection password: ")?);
         AccessCode::parse(temporary.as_bytes()).map_err(|_| invalid("enter six letters or digits"))
@@ -181,7 +190,7 @@ async fn run(command: &str, server: &str, device: &str, flags: &[String]) -> Res
     if command == "shell" {
         shell::run(connected).await
     } else {
-        desktop::run(connected, backend.unwrap_or_else(render::Backend::detect)).await
+        desktop::run(connected, backend).await
     }
 }
 

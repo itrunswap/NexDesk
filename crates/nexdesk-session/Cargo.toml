@@ -1,17 +1,19 @@
 [package]
 name = "nexdesk-session"
-description = "NexDesk LAN session establishment, authentication and signaling"
+description = "Twinsill LAN session establishment, authentication and signaling"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
 
 [features]
-default = ["native"]
-native = ["dep:nexdesk-directory", "dep:nexdesk-media", "dep:nexdesk-platform", "dep:reqwest", "dep:tokio"]
+default = ["native", "webrtc"]
+webrtc = ["native", "nexdesk-media/webrtc"]
+native = ["dep:log", "dep:nexdesk-directory", "dep:nexdesk-media", "dep:nexdesk-platform", "dep:nexdesk-transport", "dep:reqwest", "dep:tokio", "dep:webrtc-ice", "dep:webrtc-util"]
 browser = ["ring/wasm32_unknown_unknown_js"]
 
 [dependencies]
+log = { version = "0.4", optional = true }
 prost.workspace = true
 argon2.workspace = true
 base64.workspace = true
@@ -19,6 +21,9 @@ nexdesk-core.workspace = true
 nexdesk-directory = { workspace = true, optional = true }
 nexdesk-media = { workspace = true, optional = true }
 nexdesk-platform = { workspace = true, optional = true }
+nexdesk-transport = { workspace = true, optional = true }
+webrtc-ice = { version = "=0.17.3", optional = true }
+webrtc-util = { version = "=0.17.3", default-features = false, features = ["conn"], optional = true }
 opaque-ke.workspace = true
 rand.workspace = true
 reqwest = { workspace = true, optional = true }
@@ -29,6 +34,12 @@ sha2.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, optional = true }
 zeroize.workspace = true
+
+[dev-dependencies]
+async-trait = "0.1"
+stun = "=0.17.3"
+tokio = { workspace = true, features = ["test-util"] }
+turn = "=0.17.3"
 
 [lints]
 workspace = true

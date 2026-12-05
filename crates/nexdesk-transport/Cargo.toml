@@ -1,0 +1,26 @@
+[package]
+name = "nexdesk-transport"
+description = "Authenticated Twinsill Media Protocol v1 over UDP"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+reed-solomon-simd.workspace = true
+ring.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+rand = { workspace = true, features = ["std_rng"] }
+tempfile.workspace = true
+
+[[bench]]
+name = "udp_simulation"
+harness = false
+
+[lints]
+workspace = true

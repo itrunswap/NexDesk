@@ -1,4 +1,4 @@
-"""Sign, verify, activate and roll back portable NexDesk builds."""
+"""Sign, verify, activate and roll back portable Twinsill builds."""
 
 import argparse
 import hashlib

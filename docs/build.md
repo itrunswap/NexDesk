@@ -1,6 +1,6 @@
 # 各端运行与打包
 
-在仓库根目录运行各段命令，或按示例切换到对应子目录。`0.1.10` 的各平台发行包使用 `v0.1.10` 标签对应的源码。桌面和移动版本取自 `apps/desktop/pubspec.yaml`，目录协议版本通过 `/healthz` 查看。[v0.1.10 发行包](https://github.com/itrunswap/NexDesk/releases/tag/v0.1.10)
+在仓库根目录运行各段命令。各平台发行包使用对应 Git 标签的源码。桌面与移动版本取自 `apps/desktop/pubspec.yaml`，目录版本可运行 `twinsill-signaling --version` 查看。[发行页](https://github.com/itrunswap/Twinsill/releases)
 
 | 工具 | 版本与用途 |
 | --- | --- |
@@ -14,7 +14,9 @@
 
 ## Windows
 
-安装 Git、Rust MSVC 工具链、Flutter、Visual Studio 的“使用 C++ 的桌面开发”工作负载及 Windows SDK。使用 x64 开发者 PowerShell，原生媒体 SDK 由脚本下载并校验。
+安装 Git、Rust MSVC 工具链、Flutter、Visual Studio 的“使用 C++ 的桌面开发”工作负载及 Windows SDK。使用 x64 开发者 PowerShell。默认版的 WebRTC SDK 由脚本下载并校验。
+
+Windows 的独立 Opus 依赖 `audiopus_sys` 需要 CMake 编译。可单独安装 CMake，或通过 Visual Studio Installer 安装 C++ CMake 工具组件。在构建前运行 `cmake --version` 确认当前终端能找到它。
 
 ```powershell
 rustup override set 1.96.0
@@ -27,22 +29,36 @@ flutter pub get --enforce-lockfile
 flutter build windows --release --no-pub
 $bundle = 'build\windows\x64\runner\Release'
 Copy-Item -LiteralPath @(
-    "$native\nexdesk-agent.exe",
+    "$native\twinsill-agent.exe",
     "$native\nexdesk_ffi.dll",
-    "$native\nexdesk-cli.exe"
+    "$native\twinsill-cli.exe"
 ) -Destination $bundle
 Pop-Location
-& .\apps\desktop\build\windows\x64\runner\Release\nexdesk_desktop.exe
+& .\apps\desktop\build\windows\x64\runner\Release\twinsill_desktop.exe
 ```
 
 分发 `apps/desktop/build/windows/x64/runner/Release` 内的全部文件。以下命令生成 ZIP，保留 Flutter 资源目录结构。
 
 ```powershell
-Compress-Archive -Path 'apps\desktop\build\windows\x64\runner\Release\*' -DestinationPath 'target\NexDesk-Desktop-Windows-x64.zip'
-Get-FileHash 'target\NexDesk-Desktop-Windows-x64.zip' -Algorithm SHA256
+Compress-Archive -Path 'apps\desktop\build\windows\x64\runner\Release\*' -DestinationPath 'target\Twinsill-Desktop-Windows-x64.zip'
+Get-FileHash 'target\Twinsill-Desktop-Windows-x64.zip' -Algorithm SHA256
 ```
 
 开发时可从 `apps/desktop` 运行 `flutter run -d windows`。若把 Rust 文件留在 Cargo 输出目录，同时传入 `--dart-define=NEXDESK_CORE_LIBRARY=<DLL 完整路径>` 和 `--dart-define=NEXDESK_AGENT_PATH=<代理完整路径>`。
+
+### Windows 纯 Native UDP 版
+
+默认版保留浏览器、旧客户端和 WebRTC 回退。纯 Native UDP 版用于两端均支持 Step 2.4 纯 Native 协商的 Windows 会话，支持局域网及 ID 连接的 UDP 打洞和 TURN UDP 中继。M1 浏览器预览及 WebRTC 会话由默认版提供。Flutter 使用同一套桌面界面，构建变体由随包分发的 Rust 文件决定。
+
+```powershell
+cargo build --locked --release --no-default-features -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli --target-dir target/native-only
+cargo tree --locked --no-default-features -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli
+$env:CARGO_TARGET_DIR = (Resolve-Path target/native-only).Path
+$flutterRoot = Split-Path (Split-Path (Get-Command flutter.bat).Source)
+.\tools\m1\build-windows-preview.ps1 -FlutterRoot $flutterRoot -Configuration Release -NativeOnly -SkipCargo
+```
+
+纯 Native UDP 版的构建依赖不含 `libwebrtc`、`webrtc-sys` 和 `webrtc-sys-build`。Rust ICE 依赖继续提供 STUN 和 TURN。构建后可在 `apps/desktop/build/nexdesk-windows-x64-native-release` 打开 `twinsill_desktop.exe`。独立 CLI 位于 `target/native-only/release/twinsill-cli.exe`。重新构建默认版时为它指定单独的 Cargo 输出目录。检查会话工具条中的实际传输引擎和编码格式。
 
 ## macOS
 
@@ -54,9 +70,10 @@ sudo xcodebuild -runFirstLaunch
 bash tools/release/package-macos.sh
 ```
 
-输出在 `target/release-<版本号>/`，包括 `NexDesk.app` 的 ZIP 和独立 SHA-256 文件。首次作为被控端使用时，在「系统设置 → 隐私与安全性」授予屏幕录制和辅助功能权限。GitHub 预览包使用 ad hoc 签名，Gatekeeper 可能要求到「隐私与安全性」确认打开。用于正式分发时设置 `NEXDESK_MACOS_SIGN_IDENTITY` 和 `NEXDESK_NOTARY_PROFILE` 再执行同一脚本，完成 Developer ID 签名、公证和 stapling。[Apple 的应用打开说明](https://support.apple.com/102445)
+输出在 `target/release-<版本号>/`，包括 `Twinsill.app` 的 ZIP 和独立 SHA-256 文件。首次作为被控端使用时，在「系统设置 → 隐私与安全性」授予屏幕录制和辅助功能权限。GitHub 预览包使用 ad hoc 签名，Gatekeeper 可能要求到「隐私与安全性」确认打开。用于正式分发时设置 `NEXDESK_MACOS_SIGN_IDENTITY` 和 `NEXDESK_NOTARY_PROFILE` 再执行同一脚本，完成 Developer ID 签名、公证和 stapling。[Apple 的应用打开说明](https://support.apple.com/102445)
 
 GitHub Actions 使用发行标签中的应用源码和本次工作流所在提交的打包脚本。发布前在签名后的包内启动接收程序，验证原生媒体初始化、临时钥匙串中的凭据写入和重启后设备身份恢复。
+两种 macOS 架构由发行工作流同时打包。也可以单独运行 `Package macOS`，选择 `archive_only` 先验收，或选择 `verify_download` 检查已发布的包。
 
 ## Linux
 
@@ -74,20 +91,20 @@ cargo build --locked --release -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli
     flutter build linux --release --no-pub
 )
 bundle=apps/desktop/build/linux/x64/release/bundle
-install -m 755 target/release/nexdesk-agent target/release/libnexdesk_ffi.so \
-    target/release/nexdesk-cli "$bundle/"
-tar -czf target/NexDesk-Desktop-Linux-x64.tar.gz -C "$bundle" \
-    nexdesk_desktop nexdesk-agent nexdesk-cli libnexdesk_ffi.so lib data
+install -m 755 target/release/twinsill-agent target/release/libnexdesk_ffi.so \
+    target/release/twinsill-cli "$bundle/"
+tar -czf target/Twinsill-Desktop-Linux-x64.tar.gz -C "$bundle" \
+    twinsill_desktop twinsill-agent twinsill-cli libnexdesk_ffi.so lib data
 ```
 
-在图形用户会话中运行 `"$bundle/nexdesk_desktop"`。发行包需要 GTK 3、PulseAudio 客户端库和 X11 运行库。在 Ubuntu 可按发行版安装 `libgtk-3-0t64`（旧版为 `libgtk-3-0`）、`libpulse0`、`libx11-6`、`libxext6`、`libxrandr2` 和 `libxtst6`。用 `ldd ./nexdesk_desktop` 和 `ldd ./nexdesk-cli` 核对缺少的动态库。PulseAudio 或 PipeWire 的 PulseAudio 兼容服务提供系统声音。准备打包到更旧的发行版时，在相同或更早的系统上构建并校验 glibc 与 GTK 依赖。
+在图形用户会话中运行 `"$bundle/twinsill_desktop"`。发行包需要 GTK 3、PulseAudio 客户端库和 X11 运行库。在 Ubuntu 可按发行版安装 `libgtk-3-0t64`（旧版为 `libgtk-3-0`）、`libpulse0`、`libx11-6`、`libxext6`、`libxrandr2` 和 `libxtst6`。用 `ldd ./twinsill_desktop` 和 `ldd ./twinsill-cli` 核对缺少的动态库。PulseAudio 或 PipeWire 的 PulseAudio 兼容服务提供系统声音。准备打包到更旧的发行版时，在相同或更早的系统上构建并校验 glibc 与 GTK 依赖。
 
 ## Android
 
 安装 Flutter、JDK 21、Android SDK 平台和构建工具。调试时可以在 `apps/desktop` 执行 `flutter run -d <设备编号>`。发布 APK 使用自己的 keystore，在仓库外创建签名属性文件，包含 `storeFile`、`storePassword`、`keyAlias`、`keyPassword`。`storeFile` 使用绝对路径。
 
 ```powershell
-$env:NEXDESK_ANDROID_SIGNING_PROPERTIES = 'C:\secure\nexdesk-signing.properties'
+$env:NEXDESK_ANDROID_SIGNING_PROPERTIES = Read-Host '签名属性文件绝对路径'
 Set-Location apps\desktop
 flutter pub get --enforce-lockfile
 flutter build apk --release --no-pub --target-platform android-arm64
@@ -118,25 +135,39 @@ rustup target add wasm32-unknown-unknown
 cargo install --locked wasm-bindgen-cli --version 0.2.130
 bash tools/m4/build-web.sh
 cargo build --locked --release -p nexdesk-signaling
-./target/release/nexdesk-signaling
+./target/release/twinsill-signaling
 ```
 
-打开 `http://127.0.0.1:54000` 调试。Windows PowerShell 可运行 `.\tools\m4\build-web.ps1`，若 WASM 已在 WSL 构建，传入 `-WasmBinary <文件路径>`。Web 输出在 `apps/web/dist`。目录二进制与同版本 Web 输出可通过下列命令打包为自托管资产，Windows 上将文件名换成 `nexdesk-signaling.exe`。
+打开 `http://127.0.0.1:54000` 调试。Windows PowerShell 可运行 `.\tools\m4\build-web.ps1`，若 WASM 已在 WSL 构建，传入 `-WasmBinary <文件路径>`。Web 输出在 `apps/web/dist`。目录二进制与同版本 Web 输出可通过下列命令打包为自托管资产，Windows 上将文件名换成 `twinsill-signaling.exe`。
 
 ```sh
-python3 tools/release/package-server.py target/release/nexdesk-signaling
+python3 tools/release/package-server.py target/release/twinsill-signaling
 ```
 
 `package-server.py` 把 Vite 输出、第三方声明和部署样例一起打包。通过[自托管部署](deployment.md)配置 HTTPS 和 TURN，将页面和目录接口挂在同一来源。
 
 ## CLI 与 Pi 扩展
 
-在依赖项目原生 WebRTC SDK 的桌面构建环境下执行以下命令。编译后把 `nexdesk-cli` 放在 PATH 或使用完整路径。Windows 文件名为 `nexdesk-cli.exe`。
+在依赖项目原生 WebRTC SDK 的桌面构建环境下执行以下命令。编译后把 `twinsill-cli` 放在 PATH 或使用完整路径。Windows 文件名为 `twinsill-cli.exe`。
 
 ```sh
 cargo build --locked --release -p nexdesk-cli
-./target/release/nexdesk-cli check-id 012345678
-./target/release/nexdesk-cli view https://desk.example.com 012345678 --control --render auto
+./target/release/twinsill-cli check-id 012345678
+./target/release/twinsill-cli view https://desk.example.com 012345678 --control --render auto
 ```
 
-Pi 扩展用 `pi -e "$PWD/extensions/pi/index.ts"` 加载。扩展通过 PATH 或 `NEXDESK_CLI` 调用 CLI。在 Pi 内输入 `/nexdesk` 后选择连接。单独检查扩展的 TypeScript 可在 `extensions/pi` 执行 `npm ci` 和 `npm run check`。会话快捷键和本地命令见[终端使用手册](m4-m5.md#独立终端主控)。
+Pi 扩展用 `pi -e "$PWD/extensions/pi/index.ts"` 加载。扩展通过 PATH 或 `TWINSILL_CLI` 调用 CLI。在 Pi 内输入 `/twinsill` 后选择连接。单独检查扩展的 TypeScript 可在 `extensions/pi` 执行 `npm ci` 和 `npm run check`。会话快捷键和本地命令见[终端使用手册](m4-m5.md#独立终端主控)。
+
+## 从 NexDesk 升级
+
+退出旧版后启动新包。桌面与移动端沿用原有应用标识，桌面数据库与系统凭据库继续读取既有设备身份、密码偏好、已授权设备和连接历史。协议兼容范围包括原有的 `nexdesk_*` C ABI、目录请求头、局域网发现以及 `NEXDESK_*` 环境变量。
+
+新桌面入口为 `twinsill_desktop.exe`、`Twinsill.app` 或 `twinsill_desktop`。同目录升级时，Windows 与 Linux 会更新原先启用的自动启动入口。换到新的解压目录后，可从设置重新启用自动启动。旧的 Cargo 包名仍适用于源码构建，编译产物的代理、CLI 与目录程序名分别为 `twinsill-agent`、`twinsill-cli` 和 `twinsill-signaling`。
+
+macOS 预览包使用 ad hoc 签名。遇到辅助功能或录屏授权失效时，在 macOS 的隐私和安全设置中重新确认。Android 预览包使用预览证书，与已有版本签名不同时需要卸载旧预览再安装。iOS 未签名包可由自己的 Apple 团队签名，浏览器入口可直接使用。
+
+## GitHub 发行
+
+在目标提交打版本标签，并创建同名 GitHub 草稿发行。运行 `Package Twinsill release`，传入例如 `v0.1.14`。工作流构建 Web、Pi、Windows x64、Linux x64、两种 macOS 架构、Android ARM64 预览及 iOS 未签名构建。预先打好 Windows 包时可在该工作流关闭重复构建，并把 Windows 桌面与自托管包附加到同一草稿。
+
+发布前确认所有目标资产均已上传，按文件验证 SHA-256，并附上 `SHA256SUMS.txt`。macOS 脚本另外生成逐个资产的校验文件。

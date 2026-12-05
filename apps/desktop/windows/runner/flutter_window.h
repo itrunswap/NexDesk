@@ -33,6 +33,7 @@ class FlutterWindow : public Win32Window {
   void ShowTrayMenu(HWND window);
   void RegisterBackgroundChannel();
   void RegisterSessionChannel();
+  void RegisterWindowChannel();
   bool OpenSession(const flutter::EncodableValue* arguments);
   bool FocusSession(int64_t id, bool request_close = false);
   // The project to run.
@@ -45,10 +46,13 @@ class FlutterWindow : public Win32Window {
       background_channel_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
       session_channel_;
+  std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>>
+      window_channel_;
   FlutterWindow* const home_;
   const int64_t session_id_;
   std::map<int64_t, std::unique_ptr<FlutterWindow>> sessions_;
   bool tray_enabled_ = false;
+  bool maximized_ = false;
   UINT taskbar_created_ = 0;
 };
 

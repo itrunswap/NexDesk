@@ -18,10 +18,10 @@ sign() {
 for component in "$app"/Contents/Frameworks/*.framework "$app"/Contents/Frameworks/*.dylib; do
     if [ -e "$component" ]; then sign "$component"; fi
 done
-sign "$app/Contents/MacOS/nexdesk-agent"
+sign "$app/Contents/MacOS/twinsill-agent"
 sign "$app/Contents/MacOS/libnexdesk_ffi.dylib"
-if [ -f "$app/Contents/MacOS/nexdesk-cli" ]; then
-    sign "$app/Contents/MacOS/nexdesk-cli"
+if [ -f "$app/Contents/MacOS/twinsill-cli" ]; then
+    sign "$app/Contents/MacOS/twinsill-cli"
 fi
 sign "$app"
 codesign --verify --deep --strict "$app"

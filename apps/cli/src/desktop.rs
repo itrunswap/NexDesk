@@ -16,7 +16,7 @@ use crossterm::{
     terminal,
 };
 use futures_util::StreamExt;
-use nexdesk_media::{ControlPipe, Preset, Quality, ReceivedSound, View};
+use nexdesk_media::{ControlPipe, DesktopView, Preset, Quality, ReceivedSound};
 use nexdesk_session::{
     ConnectedDesktop,
     collaboration::{Capabilities, Problem, Reply, Request, decode, encode},
@@ -32,7 +32,7 @@ use crate::{
 pub(crate) const HELP: &str = "help | zoom 1..8 | pan left/right/up/down | monitor [number] | quality auto/clear/smooth [fps] | mute | volume 0..100 | stats | control | quit";
 
 pub(crate) struct Live {
-    pub(crate) view: View,
+    pub(crate) view: DesktopView,
     pub(crate) control: ControlPipe,
     pub(crate) collaboration: Option<ControlPipe>,
     pub(crate) shell: Option<ControlPipe>,
@@ -334,7 +334,7 @@ pub(crate) async fn run(connected: ConnectedDesktop, backend: Backend) -> Result
         status: "Type help for commands.".into(),
     };
     let mut heartbeats = tokio::time::interval(Duration::from_millis(750));
-    let mut last = tokio::time::Instant::now() - Duration::from_secs(1);
+    let mut last = tokio::time::Instant::now().checked_sub(Duration::from_secs(1));
     let cadence = Duration::from_millis(1000 / backend.rate());
     let result: Result<()> = async {
         renderer.clear(&mut out)?;
@@ -350,9 +350,9 @@ pub(crate) async fn run(connected: ConnectedDesktop, backend: Backend) -> Result
                 }
                 frame = live.view.next_frame() => {
                     let Some(frame) = frame? else { break };
-                    if last.elapsed() >= cadence && size.0 >= 12 && size.1 >= 5 {
-                        last = tokio::time::Instant::now();
-                        ui.layout = Some(renderer.draw(&frame, live.viewport, size.0, size.1, &mut out)?);
+                    if last.is_none_or(|last| last.elapsed() >= cadence) && size.0 >= 12 && size.1 >= 5 {
+                        last = Some(tokio::time::Instant::now());
+                        ui.layout = renderer.draw(&frame, live.viewport, size.0, size.1, &mut out)?;
                         ui.line(&mut out, &live, backend, size)?;
                     }
                 }
@@ -433,7 +433,7 @@ impl Ui {
             .map(|state| format!("{}x{}", state.width, state.height))
             .unwrap_or_default();
         let header = format!(
-            "NexDesk  {}  {resolution}  {mode}  Ctrl+G commands  Ctrl+Q quit",
+            "Twinsill  {}  {resolution}  {mode}  Ctrl+G commands  Ctrl+Q quit",
             backend.name()
         );
         let footer = if live.remote_mode {

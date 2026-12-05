@@ -24,6 +24,7 @@ type PickerWindow = Window & {
 
 const pickers = window as PickerWindow;
 const block = 12 * 1024;
+const blocksInFlight = 8;
 const blobLimit = 64 * 1024 * 1024;
 const streamLimit = 512 * 1024 * 1024 * 1024;
 const itemLimit = 4096;
@@ -168,6 +169,63 @@ async function stamp(file: File, signal: AbortSignal): Promise<Stamp> {
   }
 }
 
+async function* fileBlocks(
+  session: RemoteSession,
+  start: number,
+  size: number,
+  signal: AbortSignal,
+  message: (offset: number) => object,
+  source?: File,
+) {
+  const controller = new AbortController();
+  const active = controller.signal;
+  const cancel = () => controller.abort(signal.reason);
+  signal.throwIfAborted();
+  signal.addEventListener("abort", cancel, { once: true });
+  const pending: {
+    offset: number;
+    length: number;
+    result: Promise<
+      | { reply: { value: { offset: number }; data: Uint8Array } }
+      | { error: unknown }
+    >;
+  }[] = [];
+  let offset = start;
+  try {
+    while (offset < size || pending.length) {
+      active.throwIfAborted();
+      while (pending.length < blocksInFlight && offset < size) {
+        const length = Math.min(block, size - offset);
+        const data = source
+          ? new Uint8Array(
+              await source.slice(offset, offset + length).arrayBuffer(),
+            )
+          : undefined;
+        const result = session.files
+          .request<{ offset: number }>(message(offset), data, active)
+          .then(
+            (reply) => ({ reply }),
+            (error: unknown) => ({ error }),
+          );
+        pending.push({ offset, length, result });
+        offset += length;
+      }
+      const current = pending.shift();
+      if (!current) break;
+      const result = await current.result;
+      if ("error" in result) throw result.error;
+      yield {
+        offset: current.offset,
+        length: current.length,
+        reply: result.reply,
+      };
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    controller.abort();
+  }
+}
+
 async function pushFile(
   session: RemoteSession,
   path: string[],
@@ -188,24 +246,23 @@ async function pushFile(
       conflict: "keep_both",
     });
     if (value.status.state === "complete") return;
-    let offset = value.status.offset;
+    const offset = value.status.offset;
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > file.size)
       throw new Error("远端确认的写入位置无效。");
-    while (offset < file.size) {
-      signal.throwIfAborted();
-      const data = new Uint8Array(
-        await file.slice(offset, offset + block).arrayBuffer(),
-      );
-      const reply = await session.files.request<{ offset: number }>(
-        { kind: "write_block", id, offset },
-        data,
-      );
-      offset += data.length;
-      if (reply.value.offset !== offset) throw new Error("写入确认不一致。");
-      report(offset);
+    for await (const chunk of fileBlocks(
+      session,
+      offset,
+      file.size,
+      signal,
+      (offset) => ({ kind: "write_block", id, offset }),
+      file,
+    )) {
+      const end = chunk.offset + chunk.length;
+      if (chunk.reply.value.offset !== end) throw new Error("写入确认不一致。");
+      report(end);
     }
     signal.throwIfAborted();
-    await session.files.request({ kind: "commit", id });
+    await session.files.request({ kind: "commit", id }, undefined, signal);
   } catch (error) {
     await session.files.request({ kind: "cancel", id }).catch(() => undefined);
     throw error;
@@ -219,11 +276,32 @@ async function pullFile(
   signal: AbortSignal,
   report: (bytes: number, total: number) => void,
 ) {
-  const { value } = await session.files.request<{ stamp: Stamp }>({
-    kind: "read_open",
-    path,
-    expected: null,
-  });
+  signal.throwIfAborted();
+  const cancel = () => {
+    void session.files
+      .request({ kind: "cancel", id: 0 })
+      .catch(() => undefined);
+  };
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    return await receiveFile(session, path, handle, signal, report);
+  } finally {
+    signal.removeEventListener("abort", cancel);
+  }
+}
+
+async function receiveFile(
+  session: RemoteSession,
+  path: string[],
+  handle: FileSystemFileHandle | undefined,
+  signal: AbortSignal,
+  report: (bytes: number, total: number) => void,
+) {
+  const { value } = await session.files.request<{ stamp: Stamp }>(
+    { kind: "read_open", path, expected: null },
+    undefined,
+    signal,
+  );
   const expected = value.stamp;
   if (
     !Number.isSafeInteger(expected.size) ||
@@ -244,23 +322,20 @@ async function pullFile(
   const hash = new FileHash();
   const chunks: Uint8Array<ArrayBuffer>[] = [];
   try {
-    for (let offset = 0; offset < expected.size; ) {
-      signal.throwIfAborted();
-      const reply = await session.files.request<{ offset: number }>({
-        kind: "read_block",
-        offset,
-      });
+    for await (const { offset, length, reply } of fileBlocks(
+      session,
+      0,
+      expected.size,
+      signal,
+      (offset) => ({ kind: "read_block", offset }),
+    )) {
       const data = reply.data.slice();
-      if (
-        reply.value.offset !== offset ||
-        data.length !== Math.min(block, expected.size - offset)
-      )
+      if (reply.value.offset !== offset || data.length !== length)
         throw new Error("远端返回的文件块不完整。");
       hash.update(data);
       if (writer) await writer.write(data);
       else chunks.push(data);
-      offset += data.length;
-      report(offset, expected.size);
+      report(offset + length, expected.size);
     }
     signal.throwIfAborted();
     if (!hash.digest().every((byte, index) => byte === expected.sha256[index]))
@@ -282,6 +357,8 @@ function announceError(error: unknown) {
   const names: Record<string, string> = {
     denied: "被控端未授权该操作。",
     conflict: "目标已存在同名项目。",
+    unsupported_destination:
+      "目标文件系统不支持当前重名处理方式，请选择其他接收目录。",
     missing: "远端项目已移动或删除。",
     changed: "传输时源文件发生变化。",
     full: "目标磁盘空间不足。",

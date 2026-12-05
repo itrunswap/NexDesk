@@ -119,6 +119,25 @@ pub(crate) struct Layout {
     top: f64,
 }
 
+struct Raster<'a> {
+    width: u32,
+    height: u32,
+    rgba: &'a [u8],
+}
+
+impl<'a> Raster<'a> {
+    fn new(width: u32, height: u32, rgba: &'a [u8]) -> Option<Self> {
+        let bytes = (width as usize)
+            .checked_mul(height as usize)?
+            .checked_mul(4)?;
+        (bytes > 0 && rgba.len() == bytes).then_some(Self {
+            width,
+            height,
+            rgba,
+        })
+    }
+}
+
 impl Layout {
     pub(crate) fn point(self, column: u16, row: u16) -> Option<(i32, i32)> {
         if column >= self.cols || row == 0 || row > self.rows {
@@ -134,11 +153,13 @@ impl Layout {
         (x.clamp(0.0, 1.0), y.clamp(0.0, 1.0))
     }
 
-    fn rgb(self, frame: &PixelFrame, column: f64, row: f64) -> [u8; 3] {
+    fn rgb(self, frame: &Raster<'_>, column: f64, row: f64) -> [u8; 3] {
         let (x, y) = self.source(column, row);
         let x = (x * f64::from(frame.width)).floor() as u32;
         let y = (y * f64::from(frame.height)).floor() as u32;
-        let index = (y.min(frame.height - 1) * frame.width + x.min(frame.width - 1)) as usize * 4;
+        let index = (y.min(frame.height - 1) as usize * frame.width as usize
+            + x.min(frame.width - 1) as usize)
+            * 4;
         [
             frame.rgba[index],
             frame.rgba[index + 1],
@@ -172,7 +193,25 @@ impl Renderer {
         cols: u16,
         rows: u16,
         out: &mut impl io::Write,
-    ) -> io::Result<Layout> {
+    ) -> io::Result<Option<Layout>> {
+        self.draw_raster(
+            Raster::new(frame.width, frame.height, &frame.rgba),
+            viewport,
+            cols,
+            rows,
+            out,
+        )
+    }
+
+    fn draw_raster(
+        &mut self,
+        frame: Option<Raster<'_>>,
+        viewport: Viewport,
+        cols: u16,
+        rows: u16,
+        out: &mut impl io::Write,
+    ) -> io::Result<Option<Layout>> {
+        let Some(frame) = frame else { return Ok(None) };
         let layout = viewport.layout(
             frame.width,
             frame.height,
@@ -181,7 +220,7 @@ impl Renderer {
         );
         match self.backend {
             Backend::Ansi => {
-                let lines = ansi(frame, layout, self.truecolor);
+                let lines = ansi(&frame, layout, self.truecolor);
                 for (row, line) in lines.iter().enumerate() {
                     if self.previous.get(row) != Some(line) {
                         write!(out, "\x1b[{};1H\x1b[2K{}", row + 2, line)?;
@@ -192,10 +231,10 @@ impl Renderer {
                 }
                 self.previous = lines;
             }
-            Backend::Kitty => kitty(frame, layout, out)?,
-            Backend::Sixel => sixel(frame, layout, out)?,
+            Backend::Kitty => kitty(&frame, layout, out)?,
+            Backend::Sixel => sixel(&frame, layout, out)?,
         }
-        Ok(layout)
+        Ok(Some(layout))
     }
 
     pub(crate) fn clear(&mut self, out: &mut impl io::Write) -> io::Result<()> {
@@ -213,17 +252,18 @@ pub(crate) fn bridge_image(
     viewport: Viewport,
     cols: u16,
     rows: u16,
-) -> (Vec<String>, Layout) {
+) -> Option<(Vec<String>, Layout)> {
+    let frame = Raster::new(frame.width, frame.height, &frame.rgba)?;
     let layout = viewport.layout(
         frame.width,
         frame.height,
         cols.clamp(1, 100),
         rows.clamp(1, 30),
     );
-    (ansi(frame, layout, true), layout)
+    Some((ansi(&frame, layout, true), layout))
 }
 
-fn ansi(frame: &PixelFrame, layout: Layout, truecolor: bool) -> Vec<String> {
+fn ansi(frame: &Raster<'_>, layout: Layout, truecolor: bool) -> Vec<String> {
     (0..layout.rows)
         .map(|y| {
             let mut row = String::with_capacity(usize::from(layout.cols) * 24);
@@ -268,7 +308,7 @@ fn set_color(
 }
 
 fn image(
-    frame: &PixelFrame,
+    frame: &Raster<'_>,
     layout: Layout,
     cell_width: u32,
     cell_height: u32,
@@ -288,7 +328,7 @@ fn image(
     (width, height, rgb)
 }
 
-fn kitty(frame: &PixelFrame, layout: Layout, out: &mut impl io::Write) -> io::Result<()> {
+fn kitty(frame: &Raster<'_>, layout: Layout, out: &mut impl io::Write) -> io::Result<()> {
     let (width, height, pixels) = image(frame, layout, 8, 16);
     let mut png = Vec::new();
     let mut encoder = png::Encoder::new(&mut png, width, height);
@@ -317,7 +357,7 @@ fn kitty(frame: &PixelFrame, layout: Layout, out: &mut impl io::Write) -> io::Re
     Ok(())
 }
 
-fn sixel(frame: &PixelFrame, layout: Layout, out: &mut impl io::Write) -> io::Result<()> {
+fn sixel(frame: &Raster<'_>, layout: Layout, out: &mut impl io::Write) -> io::Result<()> {
     let (cell_width, cell_height) = crossterm::terminal::window_size()
         .ok()
         .and_then(|window| {
@@ -343,15 +383,16 @@ fn sixel(frame: &PixelFrame, layout: Layout, out: &mut impl io::Write) -> io::Re
         );
     }
     let width = width as usize;
+    let mut masks = vec![0u8; 64 * width];
     for first in (0..height as usize).step_by(6) {
         let last = (first + 6).min(height as usize);
-        let mut masks = vec![vec![0u8; width]; 64];
+        masks.fill(0);
         for y in first..last {
             for (x, &color) in indexed[y * width..(y + 1) * width].iter().enumerate() {
-                masks[color as usize][x] |= 1 << (y - first);
+                masks[usize::from(color) * width + x] |= 1 << (y - first);
             }
         }
-        for (color, row) in masks.iter().enumerate() {
+        for (color, row) in masks.chunks_exact(width).enumerate() {
             let Some(end) = row.iter().rposition(|&mask| mask != 0) else {
                 continue;
             };
@@ -375,6 +416,31 @@ fn sixel(frame: &PixelFrame, layout: Layout, out: &mut impl io::Write) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_backends_skip_empty_and_truncated_frames() -> io::Result<()> {
+        for backend in [Backend::Ansi, Backend::Kitty, Backend::Sixel] {
+            let mut renderer = Renderer::new(backend);
+            let mut output = Vec::new();
+            for (width, height, data) in [
+                (0, 0, &[][..]),
+                (0, 100, &[]),
+                (100, 0, &[]),
+                (1, 1, &[0; 3]),
+            ] {
+                let result = renderer.draw_raster(
+                    Raster::new(width, height, data),
+                    Viewport::default(),
+                    80,
+                    24,
+                    &mut output,
+                )?;
+                assert!(result.is_none());
+            }
+            assert!(output.is_empty());
+        }
+        Ok(())
+    }
 
     #[test]
     fn zoom_and_pan_map_to_the_same_source_pixel() {

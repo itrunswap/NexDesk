@@ -1,9 +1,13 @@
 #include "win32_window.h"
 
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <flutter_windows.h>
+#include <windowsx.h>
 
 #include "resource.h"
+
+#pragma comment(lib, "comctl32.lib")
 
 namespace {
 
@@ -35,6 +39,54 @@ using EnableNonClientDpiScaling = BOOL __stdcall(HWND hwnd);
 // scale factor
 int Scale(int source, double scale_factor) {
   return static_cast<int>(source * scale_factor);
+}
+
+void ExtendFrame(HWND window) {
+  const MARGINS margins{0, 0, 1, 0};
+  DwmExtendFrameIntoClientArea(window, &margins);
+}
+
+void FitMaximizedClient(HWND window, RECT& client) {
+  if (!IsZoomed(window)) return;
+  MONITORINFO monitor{};
+  monitor.cbSize = sizeof(monitor);
+  if (GetMonitorInfoW(MonitorFromRect(&client, MONITOR_DEFAULTTONEAREST),
+                      &monitor)) {
+    RECT visible{};
+    if (IntersectRect(&visible, &client, &monitor.rcWork)) client = visible;
+  }
+}
+
+LRESULT FrameHitTest(HWND window, LPARAM point) {
+  RECT bounds{};
+  if (IsZoomed(window) || !GetWindowRect(window, &bounds)) return HTCLIENT;
+
+  const UINT dpi = GetDpiForWindow(window);
+  const int padding = GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi);
+  const int horizontal = GetSystemMetricsForDpi(SM_CXSIZEFRAME, dpi) + padding;
+  const int vertical = GetSystemMetricsForDpi(SM_CYSIZEFRAME, dpi) + padding;
+  const int x = GET_X_LPARAM(point);
+  const int y = GET_Y_LPARAM(point);
+  const bool left = x < bounds.left + horizontal;
+  const bool right = x >= bounds.right - horizontal;
+  if (y < bounds.top + vertical) {
+    return left ? HTTOPLEFT : right ? HTTOPRIGHT : HTTOP;
+  }
+  if (y >= bounds.bottom - vertical) {
+    return left ? HTBOTTOMLEFT : right ? HTBOTTOMRIGHT : HTBOTTOM;
+  }
+  return left ? HTLEFT : right ? HTRIGHT : HTCLIENT;
+}
+
+LRESULT CALLBACK FrameChildProc(HWND window, UINT message, WPARAM wparam,
+                                LPARAM lparam, UINT_PTR id, DWORD_PTR parent) {
+  if (message == WM_NCHITTEST &&
+      FrameHitTest(reinterpret_cast<HWND>(parent), lparam) != HTCLIENT) {
+    // The Flutter child fills the client area. Give resize hits to its parent.
+    return HTTRANSPARENT;
+  }
+  if (message == WM_NCDESTROY) RemoveWindowSubclass(window, FrameChildProc, id);
+  return DefSubclassProc(window, message, wparam, lparam);
 }
 
 // Dynamically loads the |EnableNonClientDpiScaling| from the User32 module.
@@ -88,7 +140,8 @@ WindowClassRegistrar* WindowClassRegistrar::instance_ = nullptr;
 
 const wchar_t* WindowClassRegistrar::GetWindowClass() {
   if (!class_registered_) {
-    WNDCLASS window_class{};
+    WNDCLASSEXW window_class{};
+    window_class.cbSize = sizeof(window_class);
     window_class.hCursor = LoadCursor(nullptr, IDC_ARROW);
     window_class.lpszClassName = kWindowClassName;
     window_class.style = CS_HREDRAW | CS_VREDRAW;
@@ -97,10 +150,13 @@ const wchar_t* WindowClassRegistrar::GetWindowClass() {
     window_class.hInstance = GetModuleHandle(nullptr);
     window_class.hIcon =
         LoadIcon(window_class.hInstance, MAKEINTRESOURCE(IDI_APP_ICON));
+    window_class.hIconSm = static_cast<HICON>(LoadImageW(
+        window_class.hInstance, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED));
     window_class.hbrBackground = 0;
     window_class.lpszMenuName = nullptr;
     window_class.lpfnWndProc = Win32Window::WndProc;
-    RegisterClass(&window_class);
+    RegisterClassExW(&window_class);
     class_registered_ = true;
   }
   return kWindowClassName;
@@ -111,7 +167,7 @@ void WindowClassRegistrar::UnregisterWindowClass() {
   class_registered_ = false;
 }
 
-Win32Window::Win32Window() {
+Win32Window::Win32Window(bool custom_frame) : custom_frame_(custom_frame) {
   ++g_active_window_count;
 }
 
@@ -123,21 +179,28 @@ Win32Window::~Win32Window() {
 bool Win32Window::Create(const std::wstring& title,
                          const Point& origin,
                          const Size& size) {
-  Destroy();
-
-  const wchar_t* window_class =
-      WindowClassRegistrar::GetInstance()->GetWindowClass();
-
   const POINT target_point = {static_cast<LONG>(origin.x),
                               static_cast<LONG>(origin.y)};
   HMONITOR monitor = MonitorFromPoint(target_point, MONITOR_DEFAULTTONEAREST);
   UINT dpi = FlutterDesktopGetDpiForMonitor(monitor);
   double scale_factor = dpi / 96.0;
+  const LONG left = Scale(origin.x, scale_factor);
+  const LONG top = Scale(origin.y, scale_factor);
+  return CreateAtPixelBounds(
+      title, {left, top, left + Scale(size.width, scale_factor),
+               top + Scale(size.height, scale_factor)});
+}
+
+bool Win32Window::CreateAtPixelBounds(const std::wstring& title,
+                                     const RECT& bounds) {
+  Destroy();
+  const wchar_t* window_class =
+      WindowClassRegistrar::GetInstance()->GetWindowClass();
 
   HWND window = CreateWindow(
       window_class, title.c_str(), WS_OVERLAPPEDWINDOW,
-      Scale(origin.x, scale_factor), Scale(origin.y, scale_factor),
-      Scale(size.width, scale_factor), Scale(size.height, scale_factor),
+      bounds.left, bounds.top, bounds.right - bounds.left,
+      bounds.bottom - bounds.top,
       nullptr, nullptr, GetModuleHandle(nullptr), this);
 
   if (!window) {
@@ -145,6 +208,14 @@ bool Win32Window::Create(const std::wstring& title,
   }
 
   UpdateTheme(window);
+  if (custom_frame_) {
+    ExtendFrame(window);
+    const DWORD round = 2;  // DWMWCP_ROUND on Windows 11.
+    DwmSetWindowAttribute(window, 33, &round, sizeof(round));
+    SetWindowPos(window, nullptr, 0, 0, 0, 0,
+                 SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER |
+                     SWP_NOACTIVATE);
+  }
 
   return OnCreate();
 }
@@ -167,6 +238,15 @@ LRESULT CALLBACK Win32Window::WndProc(HWND const window,
     EnableFullDpiSupportIfAvailable(window);
     that->window_handle_ = window;
   } else if (Win32Window* that = GetThisFromHandle(window)) {
+    if (that->custom_frame_) {
+      if (message == WM_NCCALCSIZE && wparam && lparam) {
+        auto* dimensions = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+        FitMaximizedClient(window, dimensions->rgrc[0]);
+        return 0;
+      }
+      if (message == WM_NCHITTEST) return FrameHitTest(window, lparam);
+      if (message == WM_DWMCOMPOSITIONCHANGED) ExtendFrame(window);
+    }
     return that->MessageHandler(window, message, wparam, lparam);
   }
 
@@ -218,10 +298,11 @@ Win32Window::MessageHandler(HWND hwnd,
       return 0;
   }
 
-  return DefWindowProc(window_handle_, message, wparam, lparam);
+  return DefWindowProc(hwnd, message, wparam, lparam);
 }
 
 void Win32Window::Destroy() {
+  child_content_ = nullptr;
   OnDestroy();
 
   if (window_handle_) {
@@ -241,6 +322,10 @@ Win32Window* Win32Window::GetThisFromHandle(HWND const window) noexcept {
 void Win32Window::SetChildContent(HWND content) {
   child_content_ = content;
   SetParent(content, window_handle_);
+  if (custom_frame_) {
+    SetWindowSubclass(content, FrameChildProc, 1,
+                      reinterpret_cast<DWORD_PTR>(window_handle_));
+  }
   RECT frame = GetClientArea();
 
   MoveWindow(content, frame.left, frame.top, frame.right - frame.left,

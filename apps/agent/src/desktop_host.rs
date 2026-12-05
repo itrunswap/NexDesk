@@ -18,7 +18,7 @@ use nexdesk_session::{
     collaboration::Capabilities,
     control::Grant,
     controller::ControllerIdentity,
-    pairing::{AccessCode, HostPairing},
+    pairing::{AccessCode, ConnectionSecret, CredentialKind, HostPairing},
 };
 use nexdesk_store::ApprovalPolicy;
 use ring::{
@@ -27,6 +27,7 @@ use ring::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use subtle::ConstantTimeEq;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use zeroize::Zeroizing;
 
@@ -155,6 +156,13 @@ enum LocalCommand {
         #[serde(default)]
         password: Option<String>,
     },
+    PasswordPolicy {
+        directory: bool,
+        mode: nexdesk_store::PasswordMode,
+        password: Option<String>,
+        request: u64,
+    },
+    ReloadDirectoryProxy,
     SetSource {
         source: String,
     },
@@ -163,7 +171,7 @@ enum LocalCommand {
         path: String,
     },
     ApplySettings {
-        config: ReceiverSettings,
+        config: Box<ReceiverSettings>,
     },
     RevokeController {
         request: u64,
@@ -206,20 +214,33 @@ impl DesktopHost {
     pub(crate) fn ready(
         &self,
         address: Option<SocketAddr>,
-        pairing: &HostPairing,
-        code: &AccessCode,
-        directory: Option<&(AccessCode, HostPairing)>,
+        local: (
+            &AccessCode,
+            &HostPairing,
+            &nexdesk_store::HostAuthentication,
+        ),
+        directory: Option<(
+            &AccessCode,
+            &HostPairing,
+            &nexdesk_store::HostAuthentication,
+        )>,
         shell: bool,
+        lan_label: Option<String>,
     ) {
+        let (code, pairing, auth) = local;
         let mut event = json!({"event":"ready", "managed":address.is_none(),
-            "identity":pairing.identity().to_string(), "code":code_text(code)});
+            "identity":pairing.identity().to_string(), "code":code_text(code),
+            "lan_discovery_label":lan_label,
+            "password_mode":auth.mode, "security_configured":auth.security.is_some()});
         if let Some(address) = address {
             event["address"] = json!(address.ip().to_string());
             event["port"] = json!(address.port());
         }
-        if let Some((code, pairing)) = directory {
+        if let Some((code, pairing, auth)) = directory {
             event["directory_code"] = json!(code_text(code));
             event["directory_identity"] = json!(pairing.identity().to_string());
+            event["directory_password_mode"] = json!(auth.mode);
+            event["directory_security_configured"] = json!(auth.security.is_some());
             event["shell_allowed"] = json!(shell);
         }
         report(event);
@@ -297,7 +318,7 @@ impl DesktopHost {
                 || (remote.is_none() && resume.ip != ip)
                 || resume.access.remote != remote
                 || !resume.access.permitted_by(*self.approval_policy.borrow())
-                || resume.digest != token_digest(token)
+                || !bool::from(resume.digest.ct_eq(&token_digest(token)))
                 || resume
                     .expires
                     .is_none_or(|deadline| deadline <= Instant::now())
@@ -554,7 +575,7 @@ impl DesktopHost {
         }
     }
 
-    fn revoke_mode(&self, directory: bool) {
+    pub(crate) fn revoke_mode(&self, directory: bool) {
         if let Ok(mut local) = self.local.lock() {
             self.revoked[usize::from(directory)]
                 .send_modify(|epoch| *epoch = epoch.wrapping_add(1));
@@ -662,7 +683,7 @@ impl DesktopHost {
                     Some(LocalCommand::Revoke) => self.revoke(),
                     Some(LocalCommand::ApplySettings { config }) => {
                         if let Some(receivers) = &mut receivers {
-                            receivers.apply(&self, &host, config).await;
+                            receivers.apply(&self, &host, *config).await;
                         }
                     }
                     Some(LocalCommand::RevokeController {
@@ -770,6 +791,54 @@ impl DesktopHost {
                             _ => report(json!({"event":"issue", "code":"credential_store"})),
                         }
                     }
+                    Some(LocalCommand::PasswordPolicy {
+                        directory,
+                        mode,
+                        password,
+                        request,
+                    }) => {
+                        let password = password
+                            .map(|password| {
+                                let password = zeroize::Zeroizing::new(password);
+                                ConnectionSecret::parse(
+                                    password.as_bytes(),
+                                    CredentialKind::Security,
+                                )
+                            })
+                            .transpose();
+                        if !self.persistent {
+                            report(
+                                json!({"event":"settings_result", "request":request, "error":"credential_store"}),
+                            );
+                            continue;
+                        }
+                        let Ok(password) = password else {
+                            report(
+                                json!({"event":"settings_result", "request":request, "error":"invalid_security_password"}),
+                            );
+                            continue;
+                        };
+                        let owner = host.clone();
+                        match tokio::task::spawn_blocking(move || {
+                            owner.configure_authentication(directory, mode, password)
+                        })
+                        .await
+                        {
+                            Ok(Ok((mode, configured))) => {
+                                self.revoke_mode(directory);
+                                report_password_policy(directory, mode, configured);
+                                report(
+                                    json!({"event":"settings_result", "request":request, "ok":true}),
+                                );
+                            }
+                            _ => report(
+                                json!({"event":"settings_result", "request":request, "error":"credential_store"}),
+                            ),
+                        }
+                    }
+                    Some(LocalCommand::ReloadDirectoryProxy) => {
+                        host.proxy_revision.send_replace(());
+                    }
                     Some(LocalCommand::Stop) | None => break,
                 }
             }
@@ -777,6 +846,12 @@ impl DesktopHost {
             let _ = shutdown.send(true);
         });
     }
+}
+
+fn report_password_policy(directory: bool, mode: nexdesk_store::PasswordMode, configured: bool) {
+    report(
+        json!({"event":"password_policy", "directory":directory, "mode":mode, "configured":configured}),
+    );
 }
 
 struct Prompt<'a> {

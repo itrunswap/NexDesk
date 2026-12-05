@@ -28,8 +28,8 @@ def cargo(target):
         cwd=ROOT,
     )
     for package in json.loads(output)["packages"]:
-        if package["source"] is not None:
-            directory = Path(package["manifest_path"]).parent.resolve()
+        directory = Path(package["manifest_path"]).parent.resolve()
+        if package["source"] is not None or directory == ROOT / "crates/vendor/turn":
             yield (
                 f'Rust {package["name"]} {package["version"]}',
                 package["license"] or "",
@@ -40,7 +40,7 @@ def cargo(target):
 def flutter():
     config = ROOT / "apps/desktop/.dart_tool/package_config.json"
     for package in json.loads(config.read_text(encoding="utf-8"))["packages"]:
-        if package["name"] == "nexdesk_desktop":
+        if package["name"] in ("nexdesk_desktop", "twinsill_desktop"):
             continue
         resolved = urlsplit(urljoin(config.as_uri(), package["rootUri"]))
         if resolved.scheme != "file" or resolved.netloc:
@@ -84,7 +84,7 @@ def main():
         for label, path in args.extra:
             notices.append((label, "", [Path(path)]))
         with args.output.open("x", encoding="utf-8", newline="\n") as output:
-            output.write("NexDesk third-party notices\n")
+            output.write("Twinsill third-party notices\n")
             output.write("Resolved dependency inventory and license texts included in the build inputs.\n")
             output.write("Rust and Dart inventories may also contain build/test components.\n")
             for label, license_id, paths in sorted(notices):

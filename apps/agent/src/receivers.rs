@@ -1,12 +1,14 @@
 use std::{
     io,
-    net::SocketAddr,
+    net::{SocketAddr, SocketAddrV4},
     path::Path,
     sync::{Arc, atomic::Ordering},
+    time::Duration,
 };
 
 use nexdesk_directory::ServerOrigin;
 use nexdesk_files::Root;
+use nexdesk_session::discovery::{Advertisement, advertise};
 use nexdesk_store::{ApprovalPolicy, DesktopPreferences, Store};
 use serde::Deserialize;
 use serde_json::json;
@@ -32,9 +34,18 @@ pub(crate) struct ReceiverSettings {
 #[derive(Default)]
 pub(crate) struct ManagedReceivers {
     lan: Option<Receiver<SocketAddr>>,
+    discovery: Option<watch::Sender<Option<SocketAddrV4>>>,
     directory: Option<Receiver<DirectoryReceiver>>,
     share_root: String,
     source: String,
+}
+
+impl Drop for ManagedReceivers {
+    fn drop(&mut self) {
+        if let Some(discovery) = &self.discovery {
+            discovery.send_replace(None);
+        }
+    }
 }
 
 struct Receiver<T> {
@@ -76,7 +87,8 @@ impl ManagedReceivers {
         let settings = request.settings.validated().map_err(|_| "invalid")?;
         let origin = settings
             .active_origin(&request.default_directory)
-            .map_err(|_| "directory")?;
+            .map_err(|_| "directory")?
+            .filter(|_| !settings.id_receive_disabled);
         let address = if settings.lan_allowed {
             request
                 .lan_address
@@ -87,7 +99,8 @@ impl ManagedReceivers {
         } else {
             None
         };
-        let replace_lan = self.lan.as_ref().map(|lan| lan.value) != address;
+        let replace_lan = self.lan.as_ref().map(|lan| lan.value) != address
+            || self.lan.as_ref().is_some_and(|lan| lan.close.is_closed());
         let mut lan_issue = (settings.lan_allowed && address.is_none()).then_some("address");
         let listener = if let Some(address) = address.filter(|_| replace_lan) {
             match TcpListener::bind(address).await {
@@ -162,6 +175,13 @@ impl ManagedReceivers {
         desktop.configure_permissions(settings.permissions);
         desktop.configure_approval(settings.approval_policy);
         desktop.configure_encoding(settings.video.encoding);
+        if self.discovery.is_none()
+            && let Some(metadata) = host.advertisement
+        {
+            let (sender, target) = watch::channel(None);
+            tokio::spawn(discoverable(metadata, target));
+            self.discovery = Some(sender);
+        }
         if replace_lan && (listener.is_some() || address.is_none()) {
             self.lan = None;
             host.clear_challenges(false);
@@ -169,8 +189,18 @@ impl ManagedReceivers {
             if let Some((listener, address)) = listener.zip(address) {
                 let (close, closed) = watch::channel(false);
                 let owner = host.clone();
+                let discovery = self.discovery.clone();
                 tokio::spawn(async move {
                     if serve_http(listener, owner, closed).await.is_err() {
+                        if let (Some(sender), SocketAddr::V4(address)) = (discovery, address) {
+                            sender.send_if_modified(|target| {
+                                if *target != Some(address) {
+                                    return false;
+                                }
+                                *target = None;
+                                true
+                            });
+                        }
                         report(json!({"event":"lan_issue", "endpoint":address, "error":"listen"}));
                     }
                 });
@@ -179,6 +209,22 @@ impl ManagedReceivers {
                     close,
                 });
             }
+        }
+        let active_lan = self.lan.as_ref().filter(|lan| !lan.close.is_closed());
+        if let Some(sender) = &self.discovery {
+            let advertised = active_lan
+                .filter(|_| !settings.lan_discovery_disabled)
+                .and_then(|lan| match lan.value {
+                    SocketAddr::V4(address) if address.ip().is_private() => Some(address),
+                    _ => None,
+                });
+            sender.send_if_modified(|target| {
+                if *target == advertised {
+                    return false;
+                }
+                *target = advertised;
+                true
+            });
         }
 
         let allow_shell = settings.allow_shell
@@ -194,7 +240,7 @@ impl ManagedReceivers {
         if directory_changed {
             self.directory = None;
             host.clear_challenges(true);
-            desktop.clear_resume(true);
+            desktop.revoke_mode(true);
             host.allow_shell.store(allow_shell, Ordering::Release);
             if let Some(origin) = origin {
                 let (close, closed) = watch::channel(false);
@@ -218,12 +264,40 @@ impl ManagedReceivers {
 
         report(json!({
             "event":"settings_result", "request":request.request, "settings":settings,
-            "endpoint":self.lan.as_ref().map(|lan| lan.value.to_string()),
+            "endpoint":active_lan.map(|lan| lan.value.to_string()),
             "directory":self.directory.as_ref().map(|link| link.value.origin.as_str()),
             "generation":self.directory.as_ref().map(|link| link.value.generation),
             "lan_issue":lan_issue, "share_issue":share_issue,
         }));
         Ok(())
+    }
+}
+
+async fn discoverable(metadata: Advertisement, mut target: watch::Receiver<Option<SocketAddrV4>>) {
+    loop {
+        let desired = *target.borrow_and_update();
+        let Some(endpoint) = desired else {
+            if target.changed().await.is_err() {
+                return;
+            }
+            continue;
+        };
+        tokio::select! {
+            biased;
+            change = target.changed() => {
+                if change.is_err() { return; }
+                continue;
+            }
+            _ = advertise(endpoint, metadata) => {}
+        }
+        // Rebind after a port conflict or an interface change without disturbing the LAN session.
+        tokio::select! {
+            biased;
+            change = target.changed() => {
+                if change.is_err() { return; }
+            }
+            _ = tokio::time::sleep(Duration::from_secs(2)) => {}
+        }
     }
 }
 

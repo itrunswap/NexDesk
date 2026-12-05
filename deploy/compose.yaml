@@ -46,6 +46,10 @@ services:
     profiles: [turn]
     restart: unless-stopped
     network_mode: host
+    user: '65534:65534'
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     environment:
       NEXDESK_HOST: ${NEXDESK_HOST:?set NEXDESK_HOST}
       NEXDESK_TURN_SECRET: ${NEXDESK_TURN_SECRET:-}
@@ -57,7 +61,7 @@ services:
       - ./turnserver.conf:/etc/nexdesk/turnserver.conf:ro
       - ./turn-entrypoint.sh:/etc/nexdesk/turn-entrypoint.sh:ro
     tmpfs:
-      - /tmp
+      - /tmp:mode=1777,noexec,nosuid,nodev
 
 networks:
   application:

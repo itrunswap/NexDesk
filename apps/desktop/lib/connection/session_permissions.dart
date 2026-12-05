@@ -4,7 +4,7 @@ final class SessionPermissions {
   const SessionPermissions({required this.control, required this.capabilities});
 
   static const viewing = SessionPermissions(control: false, capabilities: 1);
-  static const everyday = SessionPermissions(control: true, capabilities: 35);
+  static const everyday = SessionPermissions(control: true, capabilities: 51);
   static const full = SessionPermissions(control: true, capabilities: 63);
 
   final bool control;

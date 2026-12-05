@@ -28,6 +28,8 @@
 *.key
 *.sqlite*
 *.db
+*.obj
+*.pdb
 *.apk
 *.ipa
 *.dmg
@@ -42,15 +44,10 @@ Thumbs.db
 /.codex/
 /.aws/
 
-# Local test and validation material.
-**/test/
-**/tests/
-**/test_support/
-**/RunnerTests/
-*.test.*
+# Local test outputs. Tests and their source fixtures are tracked.
+/native/windows/--require
 /tools/**/verify*
 /tools/**/*-fixture.*
 /tools/m1/probe-windows-codecs.cpp
-/tools/release/test_release.py
 /docs/*-acceptance.md
 /docs/*-validation.md

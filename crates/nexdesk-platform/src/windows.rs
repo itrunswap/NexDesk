@@ -5,6 +5,7 @@ use windows_sys::Win32::{
         DEVMODEW, DISPLAY_DEVICE_ACTIVE, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
         EnumDisplayDevicesW, EnumDisplaySettingsExW,
     },
+    System::Diagnostics::Debug::{GetErrorMode, SEM_NOGPFAULTERRORBOX, SetErrorMode},
     UI::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext},
         Input::KeyboardAndMouse::{
@@ -28,6 +29,15 @@ pub fn initialize() {
     // SAFETY: The process calls this before creating any windows or capturers.
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// Let the desktop supervisor receive a fatal exit code without a modal Win32 dialog.
+pub fn prepare_managed_receiver() {
+    // SAFETY: The agent calls this once, before launching any receiver workers.
+    // These flags affect only this process and its descendants.
+    unsafe {
+        SetErrorMode(GetErrorMode() | SEM_NOGPFAULTERRORBOX);
     }
 }
 

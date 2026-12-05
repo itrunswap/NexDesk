@@ -12,6 +12,7 @@ import {
   type ResumeGrant,
 } from "./protocol";
 import { Files } from "./files";
+import { VideoQualityControls } from "./video-quality";
 import {
   loadConnectionPermissions,
   PermissionsDialog,
@@ -223,7 +224,7 @@ function Screen() {
     const code = new TextEncoder().encode(secret.current.value);
     secret.current.value = "";
     const controller = new AbortController();
-    if (mobile) savedCode.current = code.slice();
+    savedCode.current = code.slice();
     attempt.current = controller;
     setConnecting(true);
     setStatus("验证被控设备");
@@ -260,8 +261,8 @@ function Screen() {
       {!embedded && !session && (
         <header className="brandbar">
           <h1>
-            <span className="desk-mark" aria-hidden="true" />
-            NexDesk
+            <img className="desk-mark" src="/twinsill.svg" alt="" />
+            邻窗 Twinsill
           </h1>
           <span className="edition">Web 控制台</span>
         </header>
@@ -281,8 +282,8 @@ function Screen() {
                 <strong>{location.host}</strong>
               </div>
               <p>
-                在被控电脑打开
-                NexDesk，确认它已连接同一服务，然后使用该电脑显示的设备 ID
+                在被控电脑打开 邻窗
+                Twinsill，确认它已连接同一服务，然后使用该电脑显示的设备 ID
                 和连接密码。
               </p>
               <p>被控电脑授权后，会在此浏览器中打开远程桌面。</p>
@@ -406,13 +407,12 @@ function Workspace({
 }) {
   const [scale, setScale] = useState<"fit" | "actual" | "double">("fit");
   const [volume, setVolume] = useState(0);
-  const [preset, setPreset] = useState("auto");
-  const [fps, setFps] = useState(30);
   const [menuOpen, setMenuOpen] = useState(false);
   const [surfaceControls, setSurfaceControls] = useState<HTMLDivElement | null>(
     null,
   );
   const [filePanel, showFiles] = useState(false);
+  const [fullscreen, setFullscreen] = useState(false);
   const [keyboard, showKeyboard] = useState(false);
   const [status, setStatus] = useState("");
   const [network, setNetwork] = useState("");
@@ -446,6 +446,17 @@ function Workspace({
   }
 
   useEffect(() => {
+    const syncFullscreen = () =>
+      setFullscreen(
+        document.fullscreenElement === view.current && view.current !== null,
+      );
+    document.addEventListener("fullscreenchange", syncFullscreen);
+    syncFullscreen();
+    return () =>
+      document.removeEventListener("fullscreenchange", syncFullscreen);
+  }, []);
+
+  useEffect(() => {
     let closed = false;
     const refresh = () => {
       void session
@@ -473,16 +484,6 @@ function Workspace({
       () => setStatus(success),
       (error: unknown) => setStatus(errorText(error)),
     );
-  };
-  const applyQuality = (nextPreset: string, nextFps: number) => {
-    run(async () => {
-      await session.collaboration.request({
-        kind: "quality",
-        quality: { preset: nextPreset, fps: nextFps },
-      });
-      setPreset(nextPreset);
-      setFps(nextFps);
-    });
   };
   const sendText = (event: FormEvent) => {
     event.preventDefault();
@@ -638,40 +639,38 @@ function Workspace({
                 ))}
               </select>
             </label>
+            <label>
+              缩放{" "}
+              <select
+                value={scale}
+                onChange={(event) => {
+                  const value = event.target.value;
+                  if (
+                    value === "fit" ||
+                    value === "actual" ||
+                    value === "double"
+                  )
+                    setScale(value);
+                }}
+              >
+                <option value="fit">适配</option>
+                <option value="actual">原始像素（1:1）</option>
+                <option value="double">200%</option>
+              </select>
+            </label>
             {!mobile && (
-              <>
-                <label>
-                  缩放{" "}
-                  <select
-                    value={scale}
-                    onChange={(event) => {
-                      const value = event.target.value;
-                      if (
-                        value === "fit" ||
-                        value === "actual" ||
-                        value === "double"
-                      )
-                        setScale(value);
-                    }}
-                  >
-                    <option value="fit">适配</option>
-                    <option value="actual">原始</option>
-                    <option value="double">200%</option>
-                  </select>
-                </label>
-                <button
-                  onClick={() => {
-                    closeMenu();
-                    run(async () => {
-                      if (document.fullscreenElement)
-                        await document.exitFullscreen();
-                      else await view.current?.requestFullscreen();
-                    });
-                  }}
-                >
-                  {document.fullscreenElement ? "退出全屏" : "全屏"}
-                </button>
-              </>
+              <button
+                onClick={() => {
+                  closeMenu();
+                  run(async () => {
+                    if (document.fullscreenElement === view.current)
+                      await document.exitFullscreen();
+                    else await view.current?.requestFullscreen();
+                  });
+                }}
+              >
+                {fullscreen ? "退出全屏" : "全屏"}
+              </button>
             )}
             {mobile && state?.can_input && (
               <button
@@ -698,30 +697,7 @@ function Workspace({
           <div ref={setSurfaceControls} className="session-surface-controls" />
           <section className="session-options" aria-label="会话设置">
             <div className="bar">
-              <label>
-                画质{" "}
-                <select
-                  value={preset}
-                  onChange={(event) => applyQuality(event.target.value, fps)}
-                >
-                  <option value="auto">自动</option>
-                  <option value="clear">清晰</option>
-                  <option value="smooth">流畅</option>
-                </select>
-              </label>
-              <label>
-                帧率{" "}
-                <select
-                  value={fps}
-                  onChange={(event) =>
-                    applyQuality(preset, Number(event.target.value))
-                  }
-                >
-                  {[15, 30, 45, 60].map((rate) => (
-                    <option key={rate}>{rate}</option>
-                  ))}
-                </select>
-              </label>
+              <VideoQualityControls session={session} />
               {grant(Capability.Audio) && (
                 <>
                   <button onClick={() => setVolume(volume === 0 ? 1 : 0)}>
@@ -851,8 +827,14 @@ function Workspace({
                           token: preview.token,
                         });
                         setPreview(undefined);
-                        if (kind === "confirm" && rememberMode)
-                          session.rememberMode(value.display, value.mode);
+                        if (
+                          kind === "confirm" &&
+                          rememberMode &&
+                          !session.rememberMode(value.display, value.mode)
+                        )
+                          throw new Error(
+                            "当前分辨率已保留。浏览器存储不可用。",
+                          );
                       })
                     }
                   >

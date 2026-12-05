@@ -14,7 +14,7 @@ use nexdesk_files::{
 };
 use nexdesk_session::collaboration::Capabilities;
 use serde::{Deserialize, Serialize};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
 
 use crate::{
     collaboration::Context,
@@ -114,8 +114,10 @@ pub(crate) struct Progress {
 struct Job {
     progress: Mutex<Progress>,
     action: AtomicU8,
+    canceled_notice: Notify,
     spec: TransferSpec,
     root: Arc<Root>,
+    picked: bool,
 }
 
 impl Job {
@@ -131,6 +133,17 @@ impl Job {
 
     fn canceled(&self, context: &Context) -> bool {
         self.action.load(Relaxed) == 2 || context.ended.load(Relaxed)
+    }
+
+    fn cancel(&self) {
+        self.action.store(2, Relaxed);
+        self.canceled_notice.notify_one();
+    }
+
+    async fn wait_canceled(&self, context: &Context) {
+        while !self.canceled(context) {
+            self.canceled_notice.notified().await;
+        }
     }
 
     async fn ready(&self, context: &Context, phase: Phase) -> Result<(), FileError> {
@@ -159,10 +172,10 @@ impl Files {
         if !matches!(phase, Phase::Failed | Phase::Canceled) {
             return Err(FileError::Denied);
         }
-        if !Arc::ptr_eq(&job.root, &self.root()?) {
+        if !job.picked && !Arc::ptr_eq(&job.root, &self.root()?) {
             return Err(FileError::Changed);
         }
-        self.start(context, job.spec.clone())
+        self.start_at(context, job.spec.clone(), job.root.clone(), job.picked)
     }
 
     pub async fn set_root(&self, path: String) -> Result<(), FileError> {
@@ -235,7 +248,7 @@ impl Files {
     pub fn cancel_all(&self) {
         if let Ok(jobs) = self.jobs.lock() {
             for job in jobs.values() {
-                job.action.store(2, Relaxed);
+                job.cancel();
             }
         }
     }
@@ -244,19 +257,45 @@ impl Files {
         let jobs = self.jobs.lock().map_err(|_| FileError::Io)?;
         let job = jobs.get(&id).ok_or(FileError::Missing)?;
         if job.action.load(Relaxed) != 2 {
-            job.action.store(
-                match control {
-                    Control::Pause => 1,
-                    Control::Resume => 0,
-                    Control::Cancel => 2,
-                },
-                Relaxed,
-            );
+            match control {
+                Control::Cancel => job.cancel(),
+                Control::Pause => job.action.store(1, Relaxed),
+                Control::Resume => job.action.store(0, Relaxed),
+            }
         }
         Ok(())
     }
 
     pub fn start(&self, context: Arc<Context>, spec: TransferSpec) -> Result<u64, FileError> {
+        self.start_at(context, spec, self.root()?, false)
+    }
+
+    pub async fn upload_path(&self, context: Arc<Context>, path: String) -> Result<u64, FileError> {
+        if !context
+            .link()
+            .is_some_and(|link| link.capabilities.includes(Capabilities::FILE_WRITE))
+        {
+            return Err(FileError::Denied);
+        }
+        let (parent, name) = picked_path(path)?;
+        let root = Arc::new(disk(move || Root::open(&parent)).await?);
+        let spec = TransferSpec {
+            direction: Direction::Upload,
+            source: RelativePath::default(),
+            destination: RelativePath::default(),
+            items: vec![name],
+            conflict: Conflict::KeepBoth,
+        };
+        self.start_at(context, spec, root, true)
+    }
+
+    fn start_at(
+        &self,
+        context: Arc<Context>,
+        spec: TransferSpec,
+        root: Arc<Root>,
+        picked: bool,
+    ) -> Result<u64, FileError> {
         spec.source.validate()?;
         spec.destination.validate()?;
         let first = spec.items.first().ok_or(FileError::Invalid)?;
@@ -274,7 +313,6 @@ impl Files {
         {
             return Err(FileError::Denied);
         }
-        let root = self.root()?;
         let mut jobs = self.jobs.lock().map_err(|_| FileError::Io)?;
         if jobs.len() >= MAX_TASKS {
             let oldest = jobs
@@ -302,8 +340,10 @@ impl Files {
                 items: 0,
             }),
             action: AtomicU8::new(0),
+            canceled_notice: Notify::new(),
             spec: spec.clone(),
             root: root.clone(),
+            picked,
         });
         jobs.insert(id, job.clone());
         let gate = self.gate.clone();
@@ -332,6 +372,23 @@ impl Files {
         });
         Ok(id)
     }
+}
+
+fn picked_path(path: String) -> Result<(PathBuf, String), FileError> {
+    if path.len() > 2048 {
+        return Err(FileError::Invalid);
+    }
+    let path = PathBuf::from(path);
+    if !path.is_absolute() {
+        return Err(FileError::Invalid);
+    }
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or(FileError::Invalid)?;
+    let parent = path.parent().ok_or(FileError::Invalid)?;
+    RelativePath::default().child(name.to_owned())?;
+    Ok((parent.to_owned(), name.to_owned()))
 }
 
 struct Work {
@@ -599,9 +656,13 @@ impl Work {
             self.progress_bytes(base + offset);
         }
         self.job.ready(&self.context, Phase::Transferring).await?;
-        let (FileReply::Complete { name }, _) =
-            call(&self.context, pipe, &FileRequest::Commit { id }, Vec::new()).await?
-        else {
+        let request = FileRequest::Commit { id };
+        let committed = tokio::select! {
+            biased;
+            result = call(&self.context, pipe, &request, Vec::new()) => result?,
+            _ = self.job.wait_canceled(&self.context) => return Err(FileError::Canceled.into()),
+        };
+        let (FileReply::Complete { name }, _) = committed else {
             return Err(FileError::Invalid.into());
         };
         Ok(if name.is_some() { stamp.size } else { 0 })
@@ -644,17 +705,30 @@ impl Work {
         expected: &mut Option<Stamp>,
         incoming: &mut Option<Incoming>,
     ) -> Result<u64, TransferError> {
-        let (FileReply::Source { stamp }, _) = call(
-            &self.context,
-            pipe,
-            &FileRequest::ReadOpen {
-                path: path.clone(),
-                expected: expected.clone(),
-            },
-            Vec::new(),
-        )
-        .await?
-        else {
+        let request = FileRequest::ReadOpen {
+            path: path.clone(),
+            expected: expected.clone(),
+        };
+        let opened = tokio::select! {
+            biased;
+            _ = self.job.wait_canceled(&self.context) => None,
+            result = call(&self.context, pipe, &request, Vec::new()) => Some(result),
+        };
+        let Some(opened) = opened else {
+            // Reader cancellation has always been independent of the writer ID.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(1),
+                call(
+                    &self.context,
+                    pipe,
+                    &FileRequest::Cancel { id: 0 },
+                    Vec::new(),
+                ),
+            )
+            .await;
+            return Err(FileError::Canceled.into());
+        };
+        let (FileReply::Source { stamp }, _) = opened? else {
             return Err(FileError::Invalid.into());
         };
         if expected.as_ref().is_some_and(|old| old != &stamp) {
@@ -801,6 +875,7 @@ async fn call(
         .await
         .map_err(|error| match error {
             CallError::Lost => TransferError::Lost,
+            CallError::Timeout => FileError::Timeout.into(),
             CallError::Invalid => FileError::Invalid.into(),
         })?;
     let reply = result?;
@@ -816,4 +891,24 @@ async fn disk<T: Send + 'static>(
     tokio::task::spawn_blocking(work)
         .await
         .map_err(|_| FileError::Io)?
+}
+
+#[cfg(test)]
+mod picked_path_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_only_an_explicit_absolute_local_selection() -> Result<(), FileError> {
+        let root = std::env::temp_dir();
+        let path = root.join("项目文档.txt");
+        let (parent, basename) = picked_path(path.to_str().unwrap().to_owned())?;
+        assert_eq!(parent, root);
+        assert_eq!(basename, "项目文档.txt");
+        assert_eq!(
+            picked_path("../secret.txt".to_owned()),
+            Err(FileError::Invalid)
+        );
+        assert_eq!(picked_path("a".repeat(2049)), Err(FileError::Invalid));
+        Ok(())
+    }
 }

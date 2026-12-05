@@ -3,11 +3,13 @@ use std::{io, sync::Arc, time::Duration};
 use axum::http::StatusCode;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use futures_util::{SinkExt, StreamExt};
+use nexdesk_core::{PAIRING_HEADER, SCOPED_PAIRING_VERSION};
 use nexdesk_directory::{
     FromHost, PROTOCOL_VERSION, PairStep, Registration, RemoteIdentity, RoutedRequest,
     SOCKET_LIMIT, ServerOrigin, ToHost, registration_message, token_bytes,
 };
 use nexdesk_session::pairing::{LoginConfirmation, LoginRequest};
+use nexdesk_store::Store;
 use ring::signature::KeyPair;
 use serde_json::{Value, json};
 use tokio::{
@@ -16,14 +18,14 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{Message, protocol::WebSocketConfig},
+    MaybeTlsStream, WebSocketStream, client_async_tls_with_config, connect_async_with_config,
+    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
 use crate::{
     desktop_host::report,
-    desktop_session::{DirectorySession, finish_session},
-    server::Host,
+    desktop_session::{DirectorySession, OfferRequest, finish_session},
+    server::{Host, LoginRoute},
 };
 
 type Socket = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
@@ -44,14 +46,25 @@ pub(crate) async fn run(
         status(&origin, generation, "connecting", None);
     }
     let mut delay = Duration::from_secs(1);
+    let mut proxy_revision = host.proxy_revision.subscribe();
     while !*shutdown.borrow() {
         let outcome = tokio::select! {
             biased;
             _ = shutdown.wait_for(|value| *value) => return,
+            _ = proxy_revision.changed() => {
+                host.clear_challenges(true);
+                status(&origin, generation, "connecting", None);
+                delay = Duration::from_secs(1);
+                continue;
+            },
             result = connect(&host, &origin, generation) => result,
         };
         match outcome {
             Ok(LinkExit::Revoked) => {
+                host.clear_challenges(true);
+                if let Some(desktop) = &host.desktop {
+                    desktop.revoke_mode(true);
+                }
                 status(&origin, generation, "revoked", None);
                 return;
             }
@@ -61,6 +74,11 @@ pub(crate) async fn run(
         status(&origin, generation, "offline", None);
         tokio::select! {
             _ = shutdown.wait_for(|value| *value) => return,
+            _ = proxy_revision.changed() => {
+                status(&origin, generation, "connecting", None);
+                delay = Duration::from_secs(1);
+                continue;
+            },
             _ = sleep(delay) => {}
         }
         delay = (delay * 2).min(Duration::from_secs(20));
@@ -90,10 +108,22 @@ async fn connect(
     let config = WebSocketConfig::default()
         .max_message_size(Some(SOCKET_LIMIT))
         .max_frame_size(Some(SOCKET_LIMIT));
-    let (mut socket, _) = timeout(
-        Duration::from_secs(10),
-        connect_async_with_config(origin.websocket(), Some(config), true),
-    )
+    let mut request = origin.websocket().into_client_request()?;
+    request
+        .headers_mut()
+        .insert(PAIRING_HEADER, SCOPED_PAIRING_VERSION.to_string().parse()?);
+    let (mut socket, _) = timeout(Duration::from_secs(10), async {
+        let proxy = tokio::task::spawn_blocking(|| Store::open()?.directory_proxy()).await??;
+        if let Some(proxy) = proxy {
+            let stream = proxy.tunnel(origin).await?;
+            stream.set_nodelay(true)?;
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(
+                client_async_tls_with_config(request, stream, Some(config), None).await?,
+            )
+        } else {
+            Ok(connect_async_with_config(request, Some(config), true).await?)
+        }
+    })
     .await??;
     let ToHost::Challenge { nonce } = read_registration(&mut socket).await? else {
         return Err(io::Error::other("invalid directory challenge").into());
@@ -214,15 +244,38 @@ async fn handle_pair(
     request: RoutedRequest,
 ) -> std::result::Result<Value, StatusCode> {
     let value = match request.step {
-        PairStep::Start => {
+        PairStep::Start | PairStep::StartScoped => {
             let message: LoginRequest =
                 serde_json::from_value(request.body).map_err(|_| StatusCode::BAD_REQUEST)?;
-            let challenge = host.start_challenge(request.source, Some(request.flow), message)?;
+            let challenge = host.start_challenge(
+                request.source,
+                LoginRoute::Directory(request.flow),
+                message,
+                matches!(request.step, PairStep::StartScoped),
+            )?;
             serde_json::to_value(challenge)
         }
-        PairStep::Finish => {
-            let message: LoginConfirmation =
+        PairStep::Authenticate => {
+            let proof =
                 serde_json::from_value(request.body).map_err(|_| StatusCode::BAD_REQUEST)?;
+            host.authenticate_directory(
+                request.source,
+                &LoginRoute::Directory(request.flow),
+                proof,
+            )?;
+            Ok(Value::Null)
+        }
+        PairStep::Finish | PairStep::FinishScoped => {
+            let message = if matches!(request.step, PairStep::FinishScoped) {
+                OfferRequest::Authenticated(
+                    serde_json::from_value(request.body).map_err(|_| StatusCode::BAD_REQUEST)?,
+                )
+            } else {
+                OfferRequest::Pair(
+                    serde_json::from_value::<LoginConfirmation>(request.body)
+                        .map_err(|_| StatusCode::BAD_REQUEST)?,
+                )
+            };
             let directory = DirectorySession {
                 remote: identity,
                 flow: request.flow,

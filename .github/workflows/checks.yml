@@ -1,0 +1,149 @@
+name: Check Twinsill
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  native:
+    runs-on: windows-2025
+    timeout-minutes: 50
+    env:
+      RUSTUP_TOOLCHAIN: 1.96.0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: rustup toolchain install 1.96.0 --profile minimal --component clippy --component rustfmt
+      - name: Check native code
+        run: |
+          cargo fmt --all -- --check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo clippy --release --workspace --exclude nexdesk-browser-core --all-targets --locked -- -D warnings
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo test --release --workspace --exclude nexdesk-browser-core --locked
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cargo build --release --locked -p nexdesk-ffi
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Set up Flutter
+        run: |
+          $flutter = Join-Path $env:RUNNER_TEMP 'flutter'
+          git clone --depth 1 --branch 3.47.0 https://github.com/flutter/flutter.git $flutter
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Join-Path $flutter 'bin' | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+      - name: Check Media Foundation
+        run: |
+          .\tools\m1\test-windows-h264.ps1
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Check desktop client
+        working-directory: apps/desktop
+        run: |
+          flutter --suppress-analytics pub get --enforce-lockfile
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $formatPaths = @('lib', 'test', 'test_support') | Where-Object {
+            Test-Path -LiteralPath $_ -PathType Container
+          }
+          dart format --output=none --set-exit-if-changed @formatPaths
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          flutter analyze --no-pub
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (Test-Path -LiteralPath 'test' -PathType Container) {
+            $core = (Resolve-Path '../../target/release/nexdesk_ffi.dll').Path
+            flutter test --no-pub "--dart-define=NEXDESK_CORE_LIBRARY=$core"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          }
+
+  desktop-build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            platform: linux
+          - runner: macos-26
+            platform: macos
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 50
+    env:
+      RUSTUP_TOOLCHAIN: 1.96.0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          curl --fail --silent --show-error https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo tee /usr/share/keyrings/llvm.asc > /dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-22 cmake ninja-build pkg-config libgtk-3-dev libpulse-dev libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev
+          printf 'CC=clang-22\nCXX=clang++-22\n' >> "$GITHUB_ENV"
+      - name: Build native executables and desktop library
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "12.0"
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal
+          cargo build --release --locked -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli
+      - name: Build Flutter desktop runner
+        working-directory: apps/desktop
+        env:
+          NEXDESK_PLATFORM: ${{ matrix.platform }}
+        run: |
+          git clone --depth 1 --branch 3.47.0 https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          export PATH="$RUNNER_TEMP/flutter/bin:$PATH"
+          flutter --suppress-analytics pub get --enforce-lockfile
+          if [[ "$NEXDESK_PLATFORM" == macos ]]; then
+            flutter build macos --release --no-pub --config-only
+            xcodebuild -workspace macos/Runner.xcworkspace -scheme Runner -configuration Release -destination 'generic/platform=macOS' CODE_SIGNING_ALLOWED=NO
+          else
+            flutter build linux --release --no-pub
+          fi
+
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      RUSTUP_TOOLCHAIN: 1.96.0
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            apps/web/package-lock.json
+            extensions/pi/package-lock.json
+      - name: Build WebAssembly and Web client
+        run: |
+          rustup toolchain install 1.96.0 --profile minimal --target wasm32-unknown-unknown
+          cargo install --locked wasm-bindgen-cli --version 0.2.130
+          bash tools/m4/build-web.sh
+      - name: Check Web client
+        working-directory: apps/web
+        run: |
+          npm run lint
+          npm run format
+      - name: Check Pi extension
+        working-directory: extensions/pi
+        run: |
+          npm ci --no-audit --no-fund
+          npm run check
+
+  container:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Build deployment image
+        run: docker build --file deploy/Dockerfile --tag twinsill-ci .

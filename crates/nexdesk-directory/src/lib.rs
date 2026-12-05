@@ -7,6 +7,9 @@ use nexdesk_core::DeviceId;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
+mod proxy;
+pub use proxy::DirectoryProxy;
+
 pub const PROTOCOL_VERSION: u16 = 1;
 pub const BODY_LIMIT: usize = 80 * 1024;
 pub const SOCKET_LIMIT: usize = BODY_LIMIT + 4096;
@@ -64,12 +67,18 @@ impl ServerOrigin {
 pub enum DirectoryError {
     #[error("enter an HTTPS directory origin, or an HTTP loopback origin for development")]
     Origin,
+    #[error("the configured directory proxy is unavailable")]
+    Proxy,
     #[error("unable to reach the device directory")]
     Unreachable,
     #[error("this device is offline or unavailable")]
     Offline,
     #[error("the directory declined the request")]
     Declined,
+    #[error("the remote device rejected the pairing credentials")]
+    Rejected,
+    #[error("the controller and host must support authenticated TURN")]
+    UpgradeRequired,
     #[error("the directory or device is busy")]
     Busy,
     #[error("the connection request expired")]
@@ -170,6 +179,8 @@ pub struct DevicePresence {
 pub struct SessionRoute {
     pub id: String,
     pub ice: IceConfiguration,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pairing: Option<u8>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -202,14 +213,18 @@ pub fn token_bytes<const SIZE: usize>(encoded: &str) -> Option<[u8; SIZE]> {
 #[serde(rename_all = "snake_case")]
 pub enum PairStep {
     Start,
+    StartScoped,
+    Authenticate,
     Finish,
+    FinishScoped,
 }
 
 impl PairStep {
     fn path(self) -> &'static str {
         match self {
-            Self::Start => "start",
-            Self::Finish => "finish",
+            Self::Start | Self::StartScoped => "start",
+            Self::Authenticate => "authenticate",
+            Self::Finish | Self::FinishScoped => "finish",
         }
     }
 }
@@ -259,12 +274,25 @@ pub enum DirectoryHealth {
 
 impl DirectoryClient {
     pub fn new(origin: ServerOrigin) -> Result<Self, DirectoryError> {
-        let http = reqwest::Client::builder()
+        Self::with_proxy(origin, None)
+    }
+
+    pub fn with_proxy(
+        origin: ServerOrigin,
+        proxy: Option<&DirectoryProxy>,
+    ) -> Result<Self, DirectoryError> {
+        let mut builder = reqwest::Client::builder()
             .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| DirectoryError::Unreachable)?;
+            .redirect(reqwest::redirect::Policy::none());
+        if let Some(proxy) = proxy {
+            builder = builder.proxy(proxy.http_proxy()?);
+        }
+        let http = builder.build().map_err(|_| DirectoryError::Unreachable)?;
         Ok(Self { origin, http })
+    }
+
+    pub fn origin(&self) -> &ServerOrigin {
+        &self.origin
     }
 
     pub async fn health(&self) -> DirectoryHealth {
@@ -316,7 +344,12 @@ impl DirectoryClient {
                 10,
             )
             .await?;
-        if token_bytes::<32>(&route.id).is_none() || !route.ice.valid() {
+        if token_bytes::<32>(&route.id).is_none()
+            || !route.ice.valid()
+            || route
+                .pairing
+                .is_some_and(|version| version != nexdesk_core::SCOPED_PAIRING_VERSION)
+        {
             return Err(DirectoryError::InvalidResponse);
         }
         Ok(route)
@@ -343,8 +376,8 @@ impl DirectoryClient {
             return Err(DirectoryError::InvalidResponse);
         }
         let timeout = match step {
-            PairStep::Start => 10,
-            PairStep::Finish => 45,
+            PairStep::Start | PairStep::StartScoped | PairStep::Authenticate => 10,
+            PairStep::Finish | PairStep::FinishScoped => 45,
         };
         self.post(
             &format!("/api/v1/sessions/{}/{}", route.id, step.path()),
@@ -363,6 +396,10 @@ impl DirectoryClient {
         let response = self
             .http
             .post(format!("{}{path}", self.origin))
+            .header(
+                nexdesk_core::PAIRING_HEADER,
+                nexdesk_core::SCOPED_PAIRING_VERSION.to_string(),
+            )
             .json(body)
             .timeout(Duration::from_secs(timeout))
             .send()
@@ -377,9 +414,11 @@ async fn read_json<R: DeserializeOwned>(
 ) -> Result<R, DirectoryError> {
     match response.status().as_u16() {
         200 => {}
-        401 | 403 => return Err(DirectoryError::Declined),
+        401 => return Err(DirectoryError::Rejected),
+        403 => return Err(DirectoryError::Declined),
         404 => return Err(DirectoryError::Offline),
         410 => return Err(DirectoryError::Expired),
+        426 => return Err(DirectoryError::UpgradeRequired),
         409 | 429 | 503 => return Err(DirectoryError::Busy),
         502 | 504 => return Err(DirectoryError::Unreachable),
         _ => return Err(DirectoryError::InvalidResponse),

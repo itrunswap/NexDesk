@@ -1,0 +1,269 @@
+name: Package Twinsill release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag with a draft release
+        required: true
+        type: string
+      windows:
+        description: Build and attach Windows packages
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: package-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+env:
+  RUSTUP_TOOLCHAIN: 1.96.0
+  FLUTTER_VERSION: 3.47.0
+  RELEASE_TAG: ${{ inputs.tag }}
+
+jobs:
+  version:
+    runs-on: ubuntu-24.04
+    outputs:
+      name: ${{ steps.version.outputs.name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - name: Check tag and unpublished release
+        id: version
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version=$(awk '$1 == "version:" { split($2, parts, "+"); print parts[1] }' apps/desktop/pubspec.yaml)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && $RELEASE_TAG == "v$version" ]]
+          [[ $(gh release view "$RELEASE_TAG" --json isDraft --jq '.isDraft') == true ]]
+          printf 'name=%s\n' "$version" >> "$GITHUB_OUTPUT"
+
+  macos:
+    needs: version
+    uses: ./.github/workflows/release-macos.yml
+    with:
+      tag: ${{ inputs.tag }}
+
+  web:
+    needs: version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      VERSION: ${{ needs.version.outputs.name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            apps/web/package-lock.json
+            extensions/pi/package-lock.json
+      - name: Build WebAssembly and browser app
+        run: |
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --target wasm32-unknown-unknown
+          cargo install --locked wasm-bindgen-cli --version 0.2.130
+          bash tools/m4/build-web.sh
+          npm --prefix apps/web run lint
+          npm --prefix apps/web run format
+          node --test tools/m6/touch.test.mjs
+      - name: Build Pi extension and archives
+        run: |
+          npm --prefix extensions/pi ci --no-audit --no-fund
+          npm --prefix extensions/pi run check
+          mkdir -p dist
+          python3 tools/release/notices.py apps/web/dist/THIRD-PARTY-NOTICES.txt --web
+          (cd apps/web/dist && zip -qr "$GITHUB_WORKSPACE/dist/Twinsill-$VERSION-Web.zip" .)
+          pack=$(cd extensions/pi && npm pack --pack-destination "$GITHUB_WORKSPACE/dist" --silent)
+          mv "dist/$pack" "dist/Twinsill-$VERSION-Pi-Extension.tgz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: browser
+          path: apps/web/dist/
+          if-no-files-found: error
+      - name: Attach Web and Pi packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$RELEASE_TAG" dist/Twinsill-* --clobber
+
+  linux:
+    needs: [version, web]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: browser
+          path: apps/web/dist
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install Linux build tools and libraries
+        run: |
+          curl --fail --silent --show-error https://apt.llvm.org/llvm-snapshot.gpg.key |
+            sudo tee /usr/share/keyrings/llvm.asc > /dev/null
+          echo 'deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/noble/ llvm-toolchain-noble-22 main' |
+            sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y clang-22 cmake ninja-build pkg-config libgtk-3-dev libpulse-dev libx11-dev libxext-dev libxrandr-dev libxfixes-dev libxtst-dev
+          printf 'CC=clang-22\nCXX=clang++-22\n' >> "$GITHUB_ENV"
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+      - name: Build and package Linux desktop and directory
+        run: |
+          cargo build --locked --release -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli -p nexdesk-signaling
+          target/release/twinsill-cli --version
+          target/release/twinsill-agent --version
+          target/release/twinsill-signaling --version
+          npm --prefix apps/web ci --no-audit --no-fund
+          (cd apps/desktop && flutter --suppress-analytics pub get --enforce-lockfile && flutter build linux --release --no-pub)
+          python3 tools/release/package-desktop.py apps/desktop/build/linux/x64/release/bundle target/release
+          python3 tools/release/package-server.py target/release/twinsill-signaling
+          install -d "$RUNNER_TEMP/check"
+          tar -xzf "target/release-$VERSION/Twinsill-$VERSION-Desktop-Linux-x64.tar.gz" -C "$RUNNER_TEMP/check"
+          "$RUNNER_TEMP/check/twinsill-cli" check-id 012345678
+          ldd "$RUNNER_TEMP/check/twinsill_desktop" | tee "$RUNNER_TEMP/linkage"
+          ! grep -q 'not found' "$RUNNER_TEMP/linkage"
+      - name: Attach Linux packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$RELEASE_TAG" "target/release-$VERSION/"*Linux-x64.tar.gz --clobber
+
+  windows:
+    needs: [version, web]
+    if: ${{ inputs.windows }}
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.version.outputs.name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: browser
+          path: apps/web/dist
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - name: Install toolchains
+        run: |
+          rustup toolchain install $env:RUSTUP_TOOLCHAIN --profile minimal
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          git clone --depth 1 --branch $env:FLUTTER_VERSION https://github.com/flutter/flutter.git "$env:RUNNER_TEMP/flutter"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build Windows desktop and directory
+        run: |
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          Import-Module (Join-Path $vs 'Common7/Tools/Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $env:Path = "$(Join-Path $vs 'Common7/IDE/CommonExtensions/Microsoft/CMake/CMake/bin');$env:Path"
+          cargo build --locked --release -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli -p nexdesk-signaling
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm.cmd --prefix apps/web ci --no-audit --no-fund
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $flutter = "$env:RUNNER_TEMP/flutter"
+          & "$flutter/bin/flutter.bat" --suppress-analytics --no-version-check precache --windows
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & './tools/m1/build-windows-preview.ps1' -FlutterRoot $flutter -Configuration Release -DesktopBundle twinsill-release -SkipCargo
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $crt = Join-Path $env:VCToolsRedistDir 'x64/Microsoft.VC143.CRT'
+          python tools/release/package-desktop.py apps/desktop/build/twinsill-release target/release --runtime $crt
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python tools/release/package-server.py target/release/twinsill-signaling.exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Expand-Archive -LiteralPath "target/release-$env:VERSION/Twinsill-$env:VERSION-Desktop-Windows-x64.zip" -DestinationPath "$env:RUNNER_TEMP/check"
+          & "$env:RUNNER_TEMP/check/twinsill-cli.exe" check-id 012345678
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Attach Windows packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $files = (Get-ChildItem -LiteralPath "target/release-$env:VERSION" -Filter '*Windows-x64.zip').FullName
+          gh release upload $env:RELEASE_TAG @files --clobber
+          exit $LASTEXITCODE
+
+  mobile:
+    needs: version
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: android
+            runner: ubuntu-24.04
+          - platform: ios
+            runner: macos-26
+    runs-on: ${{ matrix.runner }}
+    env:
+      VERSION: ${{ needs.version.outputs.name }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        if: matrix.platform == 'android'
+        with:
+          distribution: temurin
+          java-version: 21
+      - name: Install Flutter
+        run: |
+          git clone --depth 1 --branch "$FLUTTER_VERSION" https://github.com/flutter/flutter.git "$RUNNER_TEMP/flutter"
+          echo "$RUNNER_TEMP/flutter/bin" >> "$GITHUB_PATH"
+      - name: Build Android ARM64 preview
+        if: matrix.platform == 'android'
+        working-directory: apps/desktop
+        run: |
+          set -euo pipefail
+          flutter --suppress-analytics --no-version-check precache --android
+          flutter pub get --enforce-lockfile
+          password=$(openssl rand -hex 24)
+          keytool -genkeypair -keystore "$RUNNER_TEMP/twinsill-preview.jks" -storepass "$password" \
+            -keypass "$password" -alias preview -keyalg RSA -keysize 2048 -validity 3650 -dname 'CN=Twinsill Preview'
+          export NEXDESK_ANDROID_SIGNING_PROPERTIES="$RUNNER_TEMP/twinsill-signing.properties"
+          umask 077
+          printf 'storeFile=%s\nstorePassword=%s\nkeyAlias=preview\nkeyPassword=%s\n' \
+            "$RUNNER_TEMP/twinsill-preview.jks" "$password" "$password" > "$NEXDESK_ANDROID_SIGNING_PROPERTIES"
+          unset password
+          flutter build apk --release --no-pub --target-platform android-arm64
+          signer=$(find "$ANDROID_HOME/build-tools" -type f -name apksigner | sort -V | tail -1)
+          "$signer" verify build/app/outputs/flutter-apk/app-release.apk
+          cp build/app/outputs/flutter-apk/app-release.apk "$RUNNER_TEMP/Twinsill-$VERSION-Android-ARM64-Preview.apk"
+      - name: Build unsigned iOS device bundle
+        if: matrix.platform == 'ios'
+        working-directory: apps/desktop
+        run: |
+          flutter pub get --enforce-lockfile
+          flutter build ios --release --no-pub --no-codesign
+          app=build/ios/iphoneos/Runner.app
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")" = "$VERSION"
+          ditto -c -k --keepParent "$app" "$RUNNER_TEMP/Twinsill-$VERSION-iOS-Unsigned.zip"
+      - name: Attach mobile package
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "$RELEASE_TAG" "$RUNNER_TEMP"/Twinsill-"$VERSION"-* --clobber

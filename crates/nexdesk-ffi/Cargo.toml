@@ -1,6 +1,6 @@
 [package]
 name = "nexdesk-ffi"
-description = "C ABI for NexDesk desktop and mobile clients"
+description = "C ABI for Twinsill desktop and mobile clients"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -9,12 +9,16 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+default = ["webrtc"]
+webrtc = ["nexdesk-media/webrtc", "nexdesk-session/webrtc"]
+
 [dependencies]
 nexdesk-core.workspace = true
 nexdesk-directory.workspace = true
 nexdesk-files.workspace = true
 nexdesk-media.workspace = true
-nexdesk-session.workspace = true
+nexdesk-session = { workspace = true, features = ["native"] }
 nexdesk-store.workspace = true
 serde.workspace = true
 serde_json.workspace = true

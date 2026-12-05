@@ -1,10 +1,18 @@
 [package]
 name = "nexdesk-cli"
-description = "Independent NexDesk terminal client entry point"
+description = "Twinsill terminal client"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 publish.workspace = true
+
+[[bin]]
+name = "twinsill-cli"
+path = "src/main.rs"
+
+[features]
+default = ["webrtc"]
+webrtc = ["nexdesk-media/webrtc", "nexdesk-session/webrtc"]
 
 [dependencies]
 base64.workspace = true
@@ -14,7 +22,7 @@ nexdesk-core.workspace = true
 nexdesk-directory.workspace = true
 nexdesk-media.workspace = true
 nexdesk-platform.workspace = true
-nexdesk-session.workspace = true
+nexdesk-session = { workspace = true, features = ["native"] }
 png = "0.18.0"
 rpassword = "7.4.0"
 serde.workspace = true

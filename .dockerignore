@@ -12,6 +12,8 @@ target
 **/ephemeral
 **/test
 **/tests
+!crates/vendor/**/tests
+!crates/vendor/**/tests/**
 **/test_support
 **/RunnerTests
 **/local.properties
@@ -22,6 +24,8 @@ target
 **/*.pem
 **/*.key
 **/*.sqlite*
+**/*.obj
+**/*.pdb
 apps/web/dist
 apps/web/public/core
 **/.env

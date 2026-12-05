@@ -31,7 +31,7 @@ pub struct SessionEvent {
 
 pub fn controller_key() -> Result<ControllerKey, StoreError> {
     let store = Store::open()?;
-    let _guard = Transaction::new_unchecked(&store.db, TransactionBehavior::Immediate)?;
+    let _guard = store.lock_credentials()?;
     if let Some(secret) = read_secret(CONTROLLER_ACCOUNT)? {
         return Ok(ControllerKey::from_pkcs8(&secret)?);
     }
@@ -107,6 +107,7 @@ impl Store {
     pub fn trusted_devices(&self) -> Result<Vec<TrustedDevice>, StoreError> {
         let mut statement = self.db.prepare(
             "SELECT scope,identity,input,capabilities,expires_at FROM trusted_controller
+             WHERE expires_at>unixepoch()
              ORDER BY expires_at DESC LIMIT 32",
         )?;
         let devices = statement.query_map([], |row| {
@@ -160,6 +161,7 @@ impl Store {
                     | "device_offline"
                     | "directory_unavailable"
                     | "relay_unavailable"
+                    | "protocol_upgrade"
                     | "device_authorization_unavailable"
             )
         {

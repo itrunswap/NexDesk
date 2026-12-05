@@ -1,17 +1,24 @@
 //! Bounded, versioned requests for desktop collaboration and file data channels.
 
-use nexdesk_media::{MediaStats, Quality};
+use nexdesk_media::MediaStats;
 use nexdesk_platform::{AudioStatus, DisplayMode};
 use serde::{Deserialize, Serialize};
 
 pub use crate::envelope::{decode, encode};
-pub use nexdesk_media::{Codec, EncodingPreference, ResolutionLimit};
+pub use nexdesk_media::{Codec, EncodingPreference, Quality, ResolutionLimit};
 
 pub const TEXT_LIMIT: usize = 4096;
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 #[serde(transparent)]
 pub struct Capabilities(u32);
+
+impl<'de> Deserialize<'de> for Capabilities {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        Self::from_bits(u32::deserialize(deserializer)?)
+            .ok_or_else(|| serde::de::Error::custom("unknown desktop capability"))
+    }
+}
 
 impl Capabilities {
     pub const fn bits(self) -> u32 {
@@ -70,7 +77,7 @@ pub enum Reply {
         quality: Quality,
     },
     Diagnostics {
-        media: MediaStats,
+        media: Box<MediaStats>,
         audio: AudioStatus,
     },
     Clipboard {

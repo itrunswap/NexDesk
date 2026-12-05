@@ -1,6 +1,8 @@
 import 'package:flutter/material.dart';
 
 import '../connection/session_permissions.dart';
+import '../ui/components/nd_components.dart';
+import '../ui/theme/nd_theme.dart';
 import 'host_controller.dart';
 import 'native_collaboration.dart' show CollaborationCapability;
 
@@ -29,19 +31,22 @@ class _ConnectionApprovalDialogState extends State<ConnectionApprovalDialog> {
     final request = widget.request;
     final decide = widget.onDecision;
     if (request.capabilities & _shell != 0) {
-      return AlertDialog(
-        title: const Text('允许远程 Shell？'),
-        content: Text('${request.peer} 请求以当前系统账号运行命令。此授权仅用于本次连接。'),
+      return NdModal(
+        title: '允许远程 Shell？',
+        closable: false,
         actions: [
-          TextButton(
+          NdButton(
+            variant: NdButtonVariant.ghost,
             onPressed: () => decide('deny', 0, false),
             child: const Text('拒绝'),
           ),
-          FilledButton(
+          NdButton(
+            variant: NdButtonVariant.primary,
             onPressed: () => decide('view', _shell, false),
             child: const Text('允许 Shell'),
           ),
         ],
+        child: Text('${request.peer} 请求以当前系统账号运行命令。此授权仅用于本次连接。'),
       );
     }
     final permissions = SessionPermissions(
@@ -53,48 +58,23 @@ class _ConnectionApprovalDialogState extends State<ConnectionApprovalDialog> {
     final canLimit =
         request.canControl || permissions.effectiveCapabilities != audio;
     final scope = request.displays ? '本机显示器' : '当前共享画面';
-    return AlertDialog(
-      title: Text(request.canControl ? '允许远程控制？' : '允许远程观看？'),
-      scrollable: true,
-      content: SizedBox(
-        width: 365,
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Text('${request.peer} 请求连接$scope。'),
-            const SizedBox(height: 8),
-            Text(
-              permissions.summary,
-              style: Theme.of(context).textTheme.bodySmall,
-            ),
-            if (request.controlNotice case final notice?) ...[
-              const SizedBox(height: 8),
-              Text(notice, style: Theme.of(context).textTheme.bodySmall),
-            ],
-            if (request.controller != null)
-              CheckboxListTile(
-                contentPadding: EdgeInsets.zero,
-                controlAffinity: ListTileControlAffinity.leading,
-                title: const Text('信任此设备 30 天'),
-                subtitle: const Text('下次按本次批准的权限免确认。'),
-                value: _remember,
-                onChanged: (value) => setState(() => _remember = value == true),
-              ),
-          ],
-        ),
-      ),
+    return NdModal(
+      title: request.canControl ? '允许远程控制？' : '允许远程观看？',
+      width: 400,
+      closable: false,
       actions: [
-        TextButton(
+        NdButton(
+          variant: NdButtonVariant.ghost,
           onPressed: () => decide('deny', 0, false),
           child: const Text('拒绝'),
         ),
         if (canLimit)
-          OutlinedButton(
+          NdButton(
             onPressed: () => decide('view', audio, _remember),
             child: const Text('仅观看'),
           ),
-        FilledButton(
+        NdButton(
+          variant: NdButtonVariant.primary,
           onPressed: () => decide(
             request.canControl ? 'control' : 'view',
             permissions.effectiveCapabilities,
@@ -109,6 +89,31 @@ class _ConnectionApprovalDialogState extends State<ConnectionApprovalDialog> {
           ),
         ),
       ],
+      child: SizedBox(
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Text('${request.peer} 请求连接$scope。'),
+            const SizedBox(height: NdSpace.sm),
+            Text(
+              permissions.summary,
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
+            if (request.controlNotice case final notice?) ...[
+              const SizedBox(height: NdSpace.sm),
+              Text(notice, style: Theme.of(context).textTheme.bodySmall),
+            ],
+            if (request.controller != null)
+              NdCheckbox(
+                label: '信任此设备 30 天',
+                subtitle: '下次按本次批准的权限免确认。',
+                value: _remember,
+                onChanged: (value) => setState(() => _remember = value),
+              ),
+          ],
+        ),
+      ),
     );
   }
 }

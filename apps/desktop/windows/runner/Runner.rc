@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "dev.nexdesk" "\0"
-            VALUE "FileDescription", "NexDesk" "\0"
+            VALUE "CompanyName", "Twinsill" "\0"
+            VALUE "FileDescription", "邻窗 Twinsill" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "nexdesk_desktop" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 dev.nexdesk. All rights reserved." "\0"
-            VALUE "OriginalFilename", "nexdesk_desktop.exe" "\0"
-            VALUE "ProductName", "NexDesk" "\0"
+            VALUE "InternalName", "twinsill_desktop" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 Twinsill contributors. All rights reserved." "\0"
+            VALUE "OriginalFilename", "twinsill_desktop.exe" "\0"
+            VALUE "ProductName", "邻窗 Twinsill" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

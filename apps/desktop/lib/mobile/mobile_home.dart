@@ -7,7 +7,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../connection/directory_origin.dart';
-import '../ui/nexdesk_theme.dart';
+import '../ui/brand.dart';
 
 class MobileHome extends StatefulWidget {
   const MobileHome({super.key});
@@ -80,9 +80,12 @@ class _MobileHomeState extends State<MobileHome> {
       appBar: AppBar(
         title: Row(
           children: [
-            const NexDeskMark(size: 30),
+            const TwinsillMark(size: 30),
             const SizedBox(width: 9),
-            Text('NexDesk', style: Theme.of(context).textTheme.titleLarge),
+            Text(
+              twinsillDisplayName,
+              style: Theme.of(context).textTheme.titleLarge,
+            ),
           ],
         ),
         shape: Border(
