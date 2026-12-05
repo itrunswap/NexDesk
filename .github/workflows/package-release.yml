@@ -11,12 +11,16 @@ on:
         description: Build and attach Windows packages
         default: true
         type: boolean
+      linux_only:
+        description: Rebuild Linux packages for a draft with an attached Web archive
+        default: false
+        type: boolean
 
 permissions:
   contents: write
 
 concurrency:
-  group: package-release-${{ inputs.tag }}
+  group: package-release-${{ inputs.tag }}-${{ inputs.linux_only && 'linux' || 'all' }}
   cancel-in-progress: false
 
 env:
@@ -47,12 +51,14 @@ jobs:
 
   macos:
     needs: version
+    if: ${{ !inputs.linux_only }}
     uses: ./.github/workflows/release-macos.yml
     with:
       tag: ${{ inputs.tag }}
 
   web:
     needs: version
+    if: ${{ !inputs.linux_only }}
     runs-on: ubuntu-24.04
     timeout-minutes: 35
     env:
@@ -98,6 +104,7 @@ jobs:
 
   linux:
     needs: [version, web]
+    if: ${{ !cancelled() && needs.version.result == 'success' && (inputs.linux_only || needs.web.result == 'success') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
@@ -108,9 +115,18 @@ jobs:
           ref: refs/tags/${{ inputs.tag }}
           persist-credentials: false
       - uses: actions/download-artifact@v4
+        if: ${{ !inputs.linux_only }}
         with:
           name: browser
           path: apps/web/dist
+      - name: Restore Web files from the draft release
+        if: ${{ inputs.linux_only }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          archive="Twinsill-$VERSION-Web.zip"
+          gh release download "$RELEASE_TAG" --dir "$RUNNER_TEMP" --pattern "$archive"
+          unzip -q "$RUNNER_TEMP/$archive" -d apps/web/dist
       - uses: actions/setup-node@v6
         with:
           node-version: 24
@@ -131,7 +147,7 @@ jobs:
       - name: Build and package Linux desktop and directory
         run: |
           cargo build --locked --release -p nexdesk-agent -p nexdesk-ffi -p nexdesk-cli -p nexdesk-signaling
-          target/release/twinsill-cli --version
+          target/release/twinsill-cli doctor
           target/release/twinsill-agent --version
           target/release/twinsill-signaling --version
           npm --prefix apps/web ci --no-audit --no-fund
@@ -150,7 +166,7 @@ jobs:
 
   windows:
     needs: [version, web]
-    if: ${{ inputs.windows }}
+    if: ${{ inputs.windows && !inputs.linux_only }}
     runs-on: windows-2025
     timeout-minutes: 60
     env:
@@ -209,6 +225,7 @@ jobs:
 
   mobile:
     needs: version
+    if: ${{ !inputs.linux_only }}
     timeout-minutes: 50
     strategy:
       fail-fast: false
